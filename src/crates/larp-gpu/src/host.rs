@@ -12823,6 +12823,16 @@ impl Host {
         Some([own.Budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage])
     }
 
+    /// Adapter description and dedicated VRAM in bytes, for the performance overlay.
+    pub(crate) fn adapter_info(&self) -> Option<(String, u64)> {
+        let adapter = self.adapter.as_ref()?;
+        // SAFETY: plain DXGI query into a local struct.
+        let desc = unsafe { adapter.GetDesc1().ok()? };
+        let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+        let name = String::from_utf16_lossy(&desc.Description[..len]).trim().to_string();
+        Some((name, desc.DedicatedVideoMemory as u64))
+    }
+
     /// Both of the system's memory groups for this process, in bytes: for
     /// the card's own memory and then for the PC's memory shared with the
     /// card, the budget, the use, what could still be reserved and what

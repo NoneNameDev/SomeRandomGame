@@ -957,27 +957,39 @@ fn read_late(late: &Late, by_drain: bool) {
     }
 }
 
-/// Hands `late` to the texture thread, started at the first one. Without
-/// the thread the drain reads it.
+/// Hands `late` to the texture worker pool, started at the first one. Without
+/// workers the drain reads it.
 fn send_late(late: &Arc<Late>) {
-    static THREAD: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Arc<Late>>>>> = OnceLock::new();
-    let thread = THREAD.get_or_init(|| {
+    static POOL: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Arc<Late>>>>> = OnceLock::new();
+    let pool = POOL.get_or_init(|| {
         let (send, receive) = std::sync::mpsc::channel::<Arc<Late>>();
-        let work = move || {
-            crate::host::frame_thread();
-            for late in receive {
-                read_late(&late, false);
-            }
-        };
-        match std::thread::Builder::new().name("larp-textures".into()).spawn(work) {
-            Ok(_) => Some(Mutex::new(send)),
-            Err(e) => {
-                tracing::warn!("texture events: no texture thread, the drains read the textures' bytes: {e}");
-                None
+        let rx = Arc::new(Mutex::new(receive));
+        let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let workers = (cores / 4).clamp(2, 4);
+        let mut started = 0usize;
+        for i in 0..workers {
+            let rx = rx.clone();
+            let work = move || {
+                crate::host::frame_thread();
+                loop {
+                    let next = rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                    let Ok(late) = next else { break };
+                    read_late(&late, false);
+                }
+            };
+            if std::thread::Builder::new().name(format!("larp-textures-{i}")).spawn(work).is_ok() {
+                started += 1;
             }
         }
+        if started > 0 {
+            tracing::info!(workers = started, "texture events: parallel detiling workers started");
+            Some(Mutex::new(send))
+        } else {
+            tracing::warn!("texture events: no texture workers, the drains read the textures' bytes");
+            None
+        }
     });
-    if let Some(send) = thread {
+    if let Some(send) = pool {
         let _ = send.lock().unwrap_or_else(|e| e.into_inner()).send(late.clone());
     }
 }

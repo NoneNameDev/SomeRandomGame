@@ -114,6 +114,20 @@ pub(crate) fn srv(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) {
     let Some(by_offset) = by_offset(device).filter(|_| element > 0) else {
+        // SAFETY: the caller's view is a buffer's.
+        let view = unsafe { desc.Anonymous.Buffer };
+        if past_by_element(view.FirstElement, view.NumElements, element) {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(
+                    first = view.FirstElement,
+                    count = view.NumElements,
+                    element,
+                    "buffer view by element ending past the buffer's first 4 GiB: not made (the runtime would remove the device; this card has no byte-offset views), its slot is left as it was"
+                );
+            });
+            return;
+        }
         // SAFETY: a live buffer and a slot of a heap of ours.
         unsafe { device.CreateShaderResourceView(buffer, Some(desc), at) };
         crate::shows::wrote(at, Some(buffer), "as a buffer view");
@@ -149,4 +163,12 @@ pub(crate) fn srv(
             );
         });
     }
+}
+
+/// Whether a view by element (`count` elements of `element` bytes from element `first`) ends
+/// past the last byte Microsoft's runtime was measured to take (module comment: a raw view
+/// ending at 0xFFFFFFC0 is taken, one ending at 0xFFFFFFF0 is not). `element` 0: not known.
+fn past_by_element(first: u64, count: u32, element: u64) -> bool {
+    const LAST_TAKEN_END: u64 = 0xFFFF_FFC0;
+    first.saturating_add(u64::from(count)).saturating_mul(element) > LAST_TAKEN_END
 }

@@ -631,11 +631,34 @@ fn parse_skip_hashes(value: &str) -> Vec<String> {
         .collect()
 }
 
+/// Passes skipped when `LARP_SKIP_PIPELINES` is not set:
+/// `CS_TemporalResolve2_Water` (9a33a94e28209a2f), the water reflections'
+/// temporal resolve, whose translation draws bright blue streaks along the
+/// shore lines; without it the water shows its reflections without them (seen
+/// in game, and a little faster).
+const SKIPPED_BY_DEFAULT: &[&str] = &["9a33a94e28209a2f"];
+
+/// The shader hashes whose pipelines are skipped: `LARP_SKIP_PIPELINES`'s
+/// (`var`) where it is set, `none` for none; else [`SKIPPED_BY_DEFAULT`].
+fn skip_hashes(var: Option<&str>) -> Vec<String> {
+    match var {
+        None => SKIPPED_BY_DEFAULT.iter().map(|h| (*h).to_owned()).collect(),
+        Some(v) if v.trim().eq_ignore_ascii_case("none") => Vec::new(),
+        Some(v) => parse_skip_hashes(v),
+    }
+}
+
 fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
     static HASHES: OnceLock<Vec<String>> = OnceLock::new();
     let hashes = HASHES.get_or_init(|| {
-        let value = std::env::var("LARP_SKIP_PIPELINES").unwrap_or_default();
-        parse_skip_hashes(&value)
+        let var = std::env::var("LARP_SKIP_PIPELINES").ok();
+        let hashes = skip_hashes(var.as_deref());
+        tracing::info!(
+            hashes = hashes.join(","),
+            by = if var.is_some() { "LARP_SKIP_PIPELINES" } else { "default (LARP_SKIP_PIPELINES=none skips none)" },
+            "pipelines: the passes of these shaders are skipped"
+        );
+        hashes
     });
     if hashes.is_empty() {
         return None;
@@ -1038,4 +1061,19 @@ pub(crate) fn live_quads_report() {
         LIVE_QUADS[0].load(Relaxed),
         LIVE_QUADS[1].load(Relaxed)
     );
+}
+
+#[cfg(test)]
+mod skip_tests {
+    use super::{SKIPPED_BY_DEFAULT, skip_hashes};
+
+    /// Unset: the defaults; `none`: nothing; a list: exactly it (the defaults
+    /// only where named), cased as the diagnostics print hashes.
+    #[test]
+    fn the_skip_list_is_the_defaults_unless_set() {
+        assert_eq!(skip_hashes(None), SKIPPED_BY_DEFAULT);
+        assert!(skip_hashes(Some(" None ")).is_empty());
+        assert!(skip_hashes(Some("")).is_empty());
+        assert_eq!(skip_hashes(Some("0B922BB75DAB88ED, nothex")), ["0b922bb75dab88ed"]);
+    }
 }

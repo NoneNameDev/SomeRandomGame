@@ -6298,6 +6298,10 @@ impl Host {
         // The mip handles' first: a handle's slots are made again after its
         // texture's copies, under the same holds.
         self.mips_send(number);
+        // Finer levels whose copies have finished on the card since: shown now.
+        for handle in crate::texevents::published(finished()) {
+            crate::descriptor::remake(handle, crate::descriptor::host::By::Drain);
+        }
         if let Some(drained) = crate::texevents::take() {
             self.texture_drain(number, drained);
         }
@@ -6409,6 +6413,11 @@ impl Host {
             }
             keep_small(number, (lease, list), Vec::new());
             self.card_sent(crate::queues::GRAPHICS);
+            // (`LARP_FILLED_LEVELS`) The levels the reads found, now that their
+            // copies are sent: shown at once or once `number` has finished.
+            for handle in crate::texevents::publish(&drained.uploads, number) {
+                crate::descriptor::remake(handle, crate::descriptor::host::By::Drain);
+            }
         }
         // Until this submission has finished (it is counted started).
         for upload in drained.uploads {

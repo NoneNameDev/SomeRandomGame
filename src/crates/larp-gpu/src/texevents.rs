@@ -456,10 +456,10 @@ pub(crate) struct Hosted {
     /// it: the shader-read state ([`SHADER_READ`]); with a copy source too
     /// for a loaded handle's texture ([`Hosted::for_loaded`]).
     rest: D3D12_RESOURCE_STATES,
-    /// Diagnostics: the first title level from which every level's bytes
-    /// were there at its last read that went into a copy
-    /// (`crate::texlevels::NEVER_READ`, `NONE_THERE`), for `crate::texlevels`.
-    #[cfg(feature = "diagnostics")]
+    /// The first title level from which every level's bytes were there at
+    /// its last read that went into a copy (`NEVER_READ`, `NONE_THERE`):
+    /// its views start there (`LARP_FILLED_LEVELS`, [`find`]), and
+    /// diagnostics also report it in `crate::texlevels`.
     present: std::sync::atomic::AtomicU32,
 }
 // SAFETY: D3D12 resources are free-threaded.
@@ -520,8 +520,7 @@ impl Hosted {
             left: AtomicBool::new(false),
             entries: Default::default(),
             rest: SHADER_READ,
-            #[cfg(feature = "diagnostics")]
-            present: std::sync::atomic::AtomicU32::new(crate::texlevels::NEVER_READ),
+            present: std::sync::atomic::AtomicU32::new(NEVER_READ),
         })
     }
 
@@ -559,13 +558,13 @@ impl Hosted {
         self.ready.store(true, Relaxed);
     }
 
-    /// Diagnostics: a read of `shape`'s levels at `address` for a copy into
-    /// it found `missing` bytes of them not there: the first level from
-    /// which all were there is noted ([`complete_from`]).
-    #[cfg(feature = "diagnostics")]
-    fn read_for_copy(&self, address: u64, shape: &Shape, missing: u64) {
+    /// A read of `shape`'s levels at `address` for a copy into it found
+    /// `missing` bytes of them not there: the first level from which all
+    /// were there is noted ([`complete_from`]). Returns the level noted
+    /// before.
+    fn read_for_copy(&self, address: u64, shape: &Shape, missing: u64) -> u32 {
         let present = if missing == 0 { shape.held } else { complete_from(address, shape) };
-        self.present.store(present, Relaxed);
+        self.present.swap(present, Relaxed)
     }
 
     /// The texture, made now if none needed it before (`by`: who asks; one
@@ -935,8 +934,10 @@ fn read_late(late: &Late, by_drain: bool) {
     if by_drain {
         add(DEFERRED, 1);
     }
-    #[cfg(feature = "diagnostics")]
-    late.hosted.read_for_copy(late.address, &late.shape, _missing);
+    let before = late.hosted.read_for_copy(late.address, &late.shape, _missing);
+    if filled_on() {
+        filled_read(late, before);
+    }
     // (Bytes not there are counted in diagnostics builds only.)
     if hash.is_some() || _missing > 0 {
         with_registry(|r| {
@@ -1150,7 +1151,6 @@ fn with_runs<R>(address: u64, size: usize, runs: &[(u64, u64)], reader: Reader, 
             read.resize(size, 0);
         }
         let bytes = &mut read[..size];
-        #[cfg_attr(not(feature = "diagnostics"), allow(unused_mut))]
         let mut missing = 0;
         for &(at, len) in runs {
             let (at, len) = (at as usize, len as usize);
@@ -1158,8 +1158,7 @@ fn with_runs<R>(address: u64, size: usize, runs: &[(u64, u64)], reader: Reader, 
             let from = address + at as u64;
             if !crate::host::read_title(from as *const u8, piece) {
                 add(UNREADABLE + reader as usize, 1);
-                #[cfg(feature = "diagnostics")]
-                {
+                if cfg!(feature = "diagnostics") || filled_on() {
                     missing += (len as u64).saturating_sub(crate::texture::mapped_bytes(from as *const u8, len));
                 }
                 // The piecewise copy skips what is not there: zeros first,
@@ -1207,7 +1206,6 @@ fn not_there(r: &Registry, entry: (u64, u64), shape: &Shape, missing: u64, at_dr
 /// [`runs`] gives for `l` (the smaller levels first in each slice). Where
 /// the layout's slices are not the title's (3D, thick), all or nothing.
 /// `crate::texlevels::NONE_THERE`: not even the smallest level.
-#[cfg(feature = "diagnostics")]
 fn complete_from(address: u64, shape: &Shape) -> u32 {
     let there = |pieces: &[(u64, u64)]| {
         pieces.iter().all(|&(at, len)| crate::texture::mapped_bytes((address + at) as *const u8, len as usize) >= len)
@@ -1217,7 +1215,116 @@ fn complete_from(address: u64, shape: &Shape) -> u32 {
             Some(pieces) => there(&pieces),
             None => level == shape.held && there(&shape.runs),
         })
-        .unwrap_or(crate::texlevels::NONE_THERE)
+        .unwrap_or(NONE_THERE)
+}
+
+/// `LARP_FILLED_LEVELS` (on; `=0` as before): a placed texture whose read
+/// found pages of its finer levels not there (zeros, black) is shown from
+/// the first level whose bytes were all there ([`find`], [`shown_from`]);
+/// its slots are made again when that level changes ([`filled_read`]), and
+/// its memory is looked at again every [`WATCH_FRAMES`] frames until all
+/// its levels are there, read again once more of them are ([`filled_watch`]).
+fn filled_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("LARP_FILLED_LEVELS")
+            .is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("off"));
+        tracing::info!(on, "textures: views start at the first level whose bytes are there (LARP_FILLED_LEVELS)");
+        on
+    })
+}
+
+fn shown_from(held: u32, present: u32, end: u32) -> u32 {
+    if filled_on() { shown_from_levels(held, present, end) } else { held }
+}
+
+fn shown_from_levels(held: u32, present: u32, end: u32) -> u32 {
+    if present > held && present < end { present } else { held }
+}
+
+const NEVER_READ: u32 = u32::MAX;
+const NONE_THERE: u32 = u32::MAX - 1;
+const WATCH_FRAMES: u64 = 8;
+const WATCH_MOST: usize = 256;
+
+static LACKING: Mutex<std::collections::BTreeSet<u64>> = Mutex::new(std::collections::BTreeSet::new());
+static FILLED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+fn lacking() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<u64>> {
+    LACKING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn filled_read(late: &Late, before: u32) {
+    let (held, end) = (late.shape.held, late.shape.base + late.shape.levels);
+    let now = late.hosted.present.load(Relaxed);
+    if now != held {
+        lacking().insert(late.address);
+        let n = FILLED[0].fetch_add(1, Relaxed) + 1;
+        if n.is_power_of_two() {
+            tracing::info!(
+                reads = n,
+                remade = FILLED[1].load(Relaxed),
+                read_again = FILLED[2].load(Relaxed),
+                address = format_args!("{:#x}", late.address),
+                held,
+                first_with_bytes = now,
+                "textures: a read found levels without bytes; views start at first filled level (LARP_FILLED_LEVELS)"
+            );
+        }
+    }
+    if shown_from_levels(held, before, end) == shown_from_levels(held, now, end) {
+        return;
+    }
+    let slots = slots_showing(late.address);
+    crate::descriptor::stage::left(late.address, late.address + 1);
+    FILLED[1].fetch_add(slots.len() as u64, Relaxed);
+    with_queue(|q| q.mirrors.extend(slots));
+}
+
+fn filled_watch() {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let frame = crate::frame::current();
+    let last = LAST.load(Relaxed);
+    if frame < last + WATCH_FRAMES || LAST.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
+        return;
+    }
+    let addresses: Vec<u64> = lacking().iter().copied().take(WATCH_MOST).collect();
+    let mut done = Vec::new();
+    for address in addresses {
+        let Some((shape, hosted)) = with_registry(|r| r.entries.get(&address).map(|e| (e.shape.clone(), e.hosted.clone())))
+        else {
+            done.push(address);
+            continue;
+        };
+        let present = hosted.present.load(Relaxed);
+        if present == shape.held {
+            done.push(address);
+            continue;
+        }
+        if present == NEVER_READ || hosted.queued.load(Relaxed) > 0 {
+            continue;
+        }
+        if complete_from(address, &shape) >= present {
+            continue;
+        }
+        let _one = EVENT.lock().unwrap_or_else(|e| e.into_inner());
+        with_registry(|r| {
+            if !r.entries.get(&address).is_some_and(|e| Arc::ptr_eq(&e.hosted, &hosted)) {
+                return;
+            }
+            FILLED[2].fetch_add(1, Relaxed);
+            hosted.queued.fetch_add(1, Relaxed);
+            let late = Late::new(hosted.clone(), shape.clone(), address);
+            with_queue(|q| q.uploads.push(Pending { late: late.clone(), frame }));
+            send_late(&late);
+        });
+    }
+    if !done.is_empty() {
+        let mut l = lacking();
+        for address in done {
+            l.remove(&address);
+        }
+    }
 }
 
 /// Diagnostics, `crate::draw` `readable`: a stage binds `view` (a placed
@@ -1614,7 +1721,8 @@ fn find(r: &Registry, view: &View) -> Found {
     let Ok(mut words) = <[u32; 10]>::try_from(&desc[..10]) else {
         return Found { texture: Err(Miss::Other), miss: None, clamped };
     };
-    if e.shape.held > 0 && !from_level(&mut words, e.shape.base, e.shape.held, e.shape.levels) {
+    let held = shown_from(e.shape.held, e.hosted.present.load(Relaxed), e.shape.base + e.shape.levels);
+    if held > 0 && !from_level(&mut words, e.shape.base, held, e.shape.levels) && e.shape.held > 0 {
         return Found { texture: Err(Miss::Other), miss: Some(NO_TEXTURE_OTHER), clamped };
     }
     Found { texture: Ok((e.hosted.clone(), words)), miss: None, clamped }
@@ -3633,6 +3741,9 @@ pub(crate) fn take() -> Option<Drained> {
     // Every upload that waits has its bytes before it leaves the queue,
     // where a release of its memory still finds it: the drain reads those
     // the texture thread has not reached, and waits for the one it is in.
+    if filled_on() {
+        filled_watch();
+    }
     let (pending, mirrors, unbind) = loop {
         let unread: Vec<Arc<Late>> = with_queue(|q| {
             let unread = |p: &&Pending| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading);

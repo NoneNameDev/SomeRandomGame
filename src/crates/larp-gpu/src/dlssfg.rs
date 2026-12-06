@@ -1722,6 +1722,13 @@ pub(crate) fn before_resize() {
 /// The thread that shows the pictures that wait, each at its time.
 fn pacer() {
     crate::host::frame_thread();
+    // Keep frame-generation pacing above normal so background decompression or
+    // shader compilation does not delay scheduled intermediate presents.
+    // SAFETY: a plain call on our own thread.
+    unsafe {
+        use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    }
     let Some(host) = crate::host::host() else { return };
     let mut presenting = held(&PRESENTING);
     const SPIN_LEAD: Duration = Duration::from_micros(1500);

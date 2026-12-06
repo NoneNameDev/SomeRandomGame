@@ -90,6 +90,7 @@ mod sysinfo {
         pub(super) gpu: String,
         pub(super) cpu: String,
         pub(super) total_ram: u64,
+        pub(super) target_res: Option<String>,
     }
 
     fn clean_spaces(s: &str) -> String {
@@ -144,7 +145,6 @@ mod sysinfo {
         let mut s = raw
             .replace("(R)", "")
             .replace("(TM)", "")
-            .replace("Core ", "")
             .replace("Processor", "")
             .replace("CPU", "");
         if let Some(idx) = s.find(" @ ") {
@@ -153,10 +153,11 @@ mod sysinfo {
         if let Some(idx) = s.find(" with ") {
             s.truncate(idx);
         }
-        for tag in [" 16-Core", " 12-Core", " 8-Core", " 6-Core", " 4-Core"] {
-            s = s.replace(tag, "");
-        }
-        s = clean_spaces(&s);
+        s = s
+            .split_whitespace()
+            .filter(|w| !w.ends_with("-Core") && *w != "Core")
+            .collect::<Vec<_>>()
+            .join(" ");
         let threads = std::thread::available_parallelism().map_or(0, |n| n.get());
         let suffix = if threads > 0 { format!(" ({threads}T)") } else { String::new() };
         let max_name = 30usize.saturating_sub(suffix.len());
@@ -190,10 +191,15 @@ mod sysinfo {
                 .and_then(|h| h.adapter_info())
                 .map(|(name, vram)| shorten_gpu(&name, vram))
                 .unwrap_or_else(|| String::from("Unknown GPU"));
+            let target_res = std::env::var("LARP_RESOLUTION")
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("default"));
             SystemInfo {
                 gpu,
                 cpu: cpu_brand(),
                 total_ram: total_physical_ram(),
+                target_res,
             }
         })
     }
@@ -425,13 +431,19 @@ mod sampler {
                 }
                 _ => None,
             };
-            // Title bar: "LARP PERF" on left, output resolution + FG badge on right.
-            let packed = OUTPUT_SIZE.load(Ordering::Relaxed);
-            let (out_w, out_h) = ((packed >> 32) as u32, packed as u32);
+            // Title bar: "LARP PERF" on left, game output resolution + FG badge on right.
+            let sys = sysinfo::get();
+            let res_tag = if let Some(res) = &sys.target_res {
+                res.clone()
+            } else {
+                let packed = OUTPUT_SIZE.load(Ordering::Relaxed);
+                let (out_w, out_h) = ((packed >> 32) as u32, packed as u32);
+                if out_w > 0 && out_h > 0 { format!("{out_w}x{out_h}") } else { String::new() }
+            };
             let fg_tag = if each > 0 { format!("FG {}x", each + 1) } else { String::new() };
-            let badge = match (out_w > 0 && out_h > 0, !fg_tag.is_empty()) {
-                (true, true) => format!("{out_w}x{out_h}  {fg_tag}"),
-                (true, false) => format!("{out_w}x{out_h}"),
+            let badge = match (!res_tag.is_empty(), !fg_tag.is_empty()) {
+                (true, true) => format!("{res_tag}  {fg_tag}"),
+                (true, false) => res_tag,
                 (false, true) => fg_tag,
                 (false, false) => String::from("F9"),
             };
@@ -444,7 +456,6 @@ mod sampler {
             }];
 
             // PC hardware specs (cached once).
-            let sys = sysinfo::get();
             rows.push(line("GPU", &sys.gpu, Tone::Text));
             rows.push(line("CPU", &sys.cpu, Tone::Text));
             rows.push(rule());

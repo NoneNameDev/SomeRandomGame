@@ -1,1 +1,1 @@
-larp.exe optimized release build 2026-12-06 23:15:17 (14775296 bytes) from src/ as committed: tiled shadow programs translated exactly (PR #432 port), texture reads kept in order per texture, filled-levels watch round robin
+larp.exe optimized release build 2026-12-07 (14801408 bytes) from src/ as committed: a Series S without DLSS or FSR runs at 1920x1080 (the console FSR4 size); launch.ps1 -Measure

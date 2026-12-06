@@ -7,7 +7,11 @@
 # shader cache, the game's saves and settings, and the log stay there too: cache\, data\,
 # logs\play.log (written anew at each launch). Nothing is asked and nothing is downloaded here: DLSS's, Streamline's and FSR's
 # libraries are configure.cmd's to fetch, and the game starts without those that are not there.
-param([switch]$Intro, [switch]$SeriesS, [switch]$Diag)
+#
+# Local addition: -Measure is a measuring run for frame-time work: frame generation off, the card's
+# time summed by what ran (LARP_CARD_TIMES, timestamps in every host list: a little slower), and the
+# submission thread's waits by reason (larp_gpu::host debug lines), into logs\play-measure.log.
+param([switch]$Intro, [switch]$SeriesS, [switch]$Diag, [switch]$Measure)
 $ErrorActionPreference = 'Stop'
 $bin = $PSScriptRoot
 $here = Split-Path -Parent $bin
@@ -47,7 +51,13 @@ if ($opt['dsp_convolution'] -eq 'off') { $env:LARP_DSP_CONVOLUTION = '0' }
 
 $logs = Join-Path $here 'logs'
 New-Item -ItemType Directory -Force $env:LARP_CACHE_DIR, $env:LARP_DATA_DIR, $logs | Out-Null
-$log = Join-Path $logs 'play.log'
+$log = Join-Path $logs $(if ($Measure) { 'play-measure.log' } else { 'play.log' })
+if ($Measure) {
+    $env:LARP_CARD_TIMES = '1'
+    $env:LARP_FRAME_GENERATION = 'off'
+    $env:LARP_LOG = 'info,larp_gpu::host=debug,larp_gpu::reflex=debug'
+    Write-Host 'measuring run: frame generation off, card times on, submission waits logged'
+}
 Set-Location $here
 $args_ = @('run', "`"$title`"", '--execute')
 if ($SeriesS) { $args_ += @('--console', 'series-s') }

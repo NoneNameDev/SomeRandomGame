@@ -1880,9 +1880,9 @@ function Select-ComboByVal($Cb, [string]$Val) {
 
 $script:rtx3060LowGpu = @{
     upscaler_sharpening = '0.2'; reflex = 'off'; texture_detail = 'default'; motion_blur = 'off'; vrs_enabled = 'default'
-    bvh_quality = 'low'; rt_directional_shadows = 'low'; rt_local_shadows = 'low'
+    bvh_quality = 'default'; rt_directional_shadows = 'low'; rt_local_shadows = 'low'
     rt_lod_light_shadows = 'off'; rt_dynamic_shadows = 'off'
-    global_illumination_quality = 'default'; lighting_quality = 'default'; reflection_quality = 'low'; mirror_quality = 'default'; ssro_sample_count = 'default'
+    global_illumination_quality = 'default'; lighting_quality = 'default'; reflection_quality = 'default'; mirror_quality = 'default'; ssro_sample_count = 'default'
     directional_shadow_quality = 'default'; local_shadow_quality = 'default'; directional_screen_space_shadow_quality = 'default'
     shadow_soft_shadows = 'default'; shadow_grass_shadows = 'low'; shadow_long_shadows = 'default'; shadow_particle_shadows = 'default'
     shadow_alpha_shadow_quality = 'default'; shadow_alpha_tinted_shadows = 'default'
@@ -1900,7 +1900,7 @@ $script:rtx3060LowGpu = @{
     Select-ComboByVal $cRate '30'
     Select-ComboByVal $cStreamBudget '6000'
     Select-ComboByVal $cCardBudget '10200'
-    Select-ComboByVal $cKeptMax '2560'
+    Select-ComboByVal $cKeptMax '3584'
     Select-ComboByVal $cKeepDrawn 'default'
     Select-ComboByVal $cDlssPreset 'e'
     $chkDspOff.IsChecked = $true
@@ -1919,7 +1919,7 @@ $script:rtx3060LowGpu = @{
     Select-ComboByVal $cRate '30'
     Select-ComboByVal $cStreamBudget '6000'
     Select-ComboByVal $cCardBudget '10200'
-    Select-ComboByVal $cKeptMax '2560'
+    Select-ComboByVal $cKeptMax '3584'
     Select-ComboByVal $cKeepDrawn 'default'
     Select-ComboByVal $cDlssPreset 'e'
     $chkDspOff.IsChecked = $true
@@ -1938,7 +1938,7 @@ $script:rtx3060LowGpu = @{
     Select-ComboByVal $cRate '30'
     Select-ComboByVal $cStreamBudget '6000'
     Select-ComboByVal $cCardBudget '10200'
-    Select-ComboByVal $cKeptMax '2560'
+    Select-ComboByVal $cKeptMax '3584'
     Select-ComboByVal $cKeepDrawn 'default'
     Select-ComboByVal $cDlssPreset 'e'
     $chkDspOff.IsChecked = $true
@@ -1957,7 +1957,7 @@ $script:rtx3060LowGpu = @{
     Select-ComboByVal $cRate '30'
     Select-ComboByVal $cStreamBudget '6000'
     Select-ComboByVal $cCardBudget '10200'
-    Select-ComboByVal $cKeptMax '2560'
+    Select-ComboByVal $cKeptMax '3584'
     Select-ComboByVal $cKeepDrawn 'default'
     Select-ComboByVal $cDlssPreset 'k'
     $chkDspOff.IsChecked = $true

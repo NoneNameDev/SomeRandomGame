@@ -11,7 +11,9 @@
 # Local addition: -Measure is a measuring run for frame-time work: frame generation off, the card's
 # time summed by what ran (LARP_CARD_TIMES, timestamps in every host list: a little slower), and the
 # submission thread's waits by reason (larp_gpu::host debug lines), into logs\play-measure.log.
-param([switch]$Intro, [switch]$SeriesS, [switch]$Diag, [switch]$Measure)
+# -Set 'NAME=value', ... sets LARP_* switches for this run alone (A/B tests), after those above:
+# the switches of the shell this is started in are not taken over.
+param([switch]$Intro, [switch]$SeriesS, [switch]$Diag, [switch]$Measure, [string[]]$Set = @())
 $ErrorActionPreference = 'Stop'
 $bin = $PSScriptRoot
 $here = Split-Path -Parent $bin
@@ -57,6 +59,11 @@ if ($Measure) {
     $env:LARP_FRAME_GENERATION = 'off'
     $env:LARP_LOG = 'info,larp_gpu::host=debug,larp_gpu::reflex=debug'
     Write-Host 'measuring run: frame generation off, card times on, submission waits logged'
+}
+foreach ($pair in $Set) {
+    if ($pair -notmatch '^(LARP_[A-Z0-9_]+)=(.*)$') { throw "-Set takes LARP_NAME=value, not $pair" }
+    Set-Item -Path "env:$($Matches[1])" -Value $Matches[2]
+    Write-Host "this run: $($Matches[1])=$($Matches[2])"
 }
 Set-Location $here
 $args_ = @('run', "`"$title`"", '--execute')

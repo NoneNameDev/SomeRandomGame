@@ -1,1 +1,1 @@
-larp.exe optimized release build 2026-12-07 (14801408 bytes) from src/ as committed: a Series S without DLSS or FSR runs at 1920x1080 (the console FSR4 size); launch.ps1 -Measure
+larp.exe optimized release build 2026-12-07 (14806528 bytes) from src/ as committed: texture levels shown once their copies ran, water reflections resolve skipped by default

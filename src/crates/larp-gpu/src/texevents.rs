@@ -560,11 +560,10 @@ impl Hosted {
 
     /// A read of `shape`'s levels at `address` for a copy into it found
     /// `missing` bytes of them not there: the first level from which all
-    /// were there is noted ([`complete_from`]). Returns the level noted
-    /// before.
-    fn read_for_copy(&self, address: u64, shape: &Shape, missing: u64) -> u32 {
-        let present = if missing == 0 { shape.held } else { complete_from(address, shape) };
-        self.present.swap(present, Relaxed)
+    /// were there ([`complete_from`]). It becomes the texture's
+    /// ([`Hosted::present`]) when the copy is the card's ([`publish`]).
+    fn found_level(&self, address: u64, shape: &Shape, missing: u64) -> u32 {
+        if missing == 0 { shape.held } else { complete_from(address, shape) }
     }
 
     /// The texture, made now if none needed it before (`by`: who asks; one
@@ -815,6 +814,10 @@ struct Late {
     /// Told when a read ends or the upload is dropped (a drain waits for a
     /// read the texture thread is in).
     settled: std::sync::Condvar,
+    /// The first level whose bytes the read found all there ([`NEVER_READ`]
+    /// before it read): what the texture shows from once the copy of these
+    /// bytes is the card's ([`publish`]), not before.
+    found: std::sync::atomic::AtomicU32,
 }
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Late {}
@@ -836,7 +839,14 @@ enum Bytes {
 
 impl Late {
     fn new(hosted: Arc<Hosted>, shape: Arc<Shape>, address: u64) -> Arc<Late> {
-        Arc::new(Late { hosted, shape, address, state: Mutex::new(Bytes::Waiting), settled: std::sync::Condvar::new() })
+        Arc::new(Late {
+            hosted,
+            shape,
+            address,
+            state: Mutex::new(Bytes::Waiting),
+            settled: std::sync::Condvar::new(),
+            found: std::sync::atomic::AtomicU32::new(NEVER_READ),
+        })
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, Bytes> {
@@ -919,6 +929,11 @@ fn read_late(late: &Late, by_drain: bool) {
         crate::texture::detile_into(&late.shape.layout, tiled, at, &f.parts)
     });
     let counted = if by_drain { 0 } else { f.total };
+    // Noted before the bytes are given as read: a drain that takes them then
+    // finds the level with them ([`publish`]).
+    if detiled {
+        late.found.store(late.hosted.found_level(late.address, &late.shape, _missing), Relaxed);
+    }
     if !settle(Bytes::Read(detiled.then_some((buffer, offset)), counted)) {
         // Released while it was read: the bytes may be anything.
         add(READ_RELEASED, 1);
@@ -934,10 +949,7 @@ fn read_late(late: &Late, by_drain: bool) {
     if by_drain {
         add(DEFERRED, 1);
     }
-    let before = late.hosted.read_for_copy(late.address, &late.shape, _missing);
-    if filled_on() {
-        filled_read(late, before);
-    }
+    // (The level found goes to the texture when its copy is sent: [`publish`].)
     // (Bytes not there are counted in diagnostics builds only.)
     if hash.is_some() || _missing > 0 {
         with_registry(|r| {
@@ -962,8 +974,8 @@ fn read_late(late: &Late, by_drain: bool) {
 ///
 /// Each worker has a queue of its own, and every read of one host texture goes to the same
 /// worker (by the texture's address, [`worker_of`]): its reads land in the order of its
-/// events. With one shared queue two reads of a texture could finish out of order, and
-/// `read_for_copy` then kept the first filled level of the earlier one while the copy of the
+/// events. With one shared queue two reads of a texture could finish out of order, and the
+/// texture then kept the first filled level of the earlier one while the copy of the
 /// later one wrote what its own bytes held: views started at levels that read black, and
 /// `LARP_FILLED_LEVELS` took the texture for filled and stopped looking at it (distant roads
 /// black or grey until the title touched the texture again). Different textures still detile
@@ -1253,7 +1265,8 @@ fn complete_from(address: u64, shape: &Shape) -> u32 {
 /// `LARP_FILLED_LEVELS` (on; `=0` as before): a placed texture whose read
 /// found pages of its finer levels not there (zeros, black) is shown from
 /// the first level whose bytes were all there ([`find`], [`shown_from`]);
-/// its slots are made again when that level changes ([`filled_read`]), and
+/// it shows from that level once the read's copy is the card's, and its
+/// slots are made again when the level changes ([`publish`]), and
 /// its memory is looked at again every [`WATCH_FRAMES`] frames until all
 /// its levels are there, read again once more of them are ([`filled_watch`]).
 fn filled_on() -> bool {
@@ -1286,18 +1299,20 @@ fn lacking() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<u64>> 
     LACKING.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn filled_read(late: &Late, before: u32) {
-    let (held, end) = (late.shape.held, late.shape.base + late.shape.levels);
-    let now = late.hosted.present.load(Relaxed);
+/// The texture at `address` of `shape` shows from level `now`, `before`
+/// before (`LARP_FILLED_LEVELS`): noted for [`filled_watch`] while levels
+/// lack bytes, and the slots to make again where the level shown changed.
+fn filled_publish(address: u64, shape: &Shape, before: u32, now: u32) -> Vec<u64> {
+    let (held, end) = (shape.held, shape.base + shape.levels);
     if now != held {
-        lacking().insert(late.address);
+        lacking().insert(address);
         let n = FILLED[0].fetch_add(1, Relaxed) + 1;
         if n.is_power_of_two() {
             tracing::info!(
                 reads = n,
                 remade = FILLED[1].load(Relaxed),
                 read_again = FILLED[2].load(Relaxed),
-                address = format_args!("{:#x}", late.address),
+                address = format_args!("{address:#x}"),
                 held,
                 first_with_bytes = now,
                 "textures: a read found levels without bytes; views start at first filled level (LARP_FILLED_LEVELS)"
@@ -1305,12 +1320,79 @@ fn filled_read(late: &Late, before: u32) {
         }
     }
     if shown_from_levels(held, before, end) == shown_from_levels(held, now, end) {
-        return;
+        return Vec::new();
     }
-    let slots = slots_showing(late.address);
-    crate::descriptor::stage::left(late.address, late.address + 1);
+    let slots = slots_showing(address);
+    crate::descriptor::stage::left(address, address + 1);
     FILLED[1].fetch_add(slots.len() as u64, Relaxed);
-    with_queue(|q| q.remakes.extend(slots));
+    slots
+}
+
+/// Levels found by reads whose copies were sent, waiting for those
+/// submissions to finish before the texture shows from them ([`publish`]):
+/// (the submission, the texture, its shape, its address, the level).
+type Publishing = (u64, Arc<Hosted>, Arc<Shape>, u64, u32);
+static PUBLISHING: Mutex<Vec<Publishing>> = Mutex::new(Vec::new());
+
+fn publishing() -> std::sync::MutexGuard<'static, Vec<Publishing>> {
+    PUBLISHING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The texture shows from level `found` ([`Hosted::present`]): the slots to
+/// make again for it.
+fn show_from(hosted: &Hosted, shape: &Shape, address: u64, found: u32) -> Vec<u64> {
+    let before = hosted.present.swap(found, Relaxed);
+    if filled_on() { filled_publish(address, shape, before, found) } else { Vec::new() }
+}
+
+/// The drain sent `uploads`' copies as part of submission `number`: the
+/// levels their reads found become the textures', each when a view of it
+/// can rely on its bytes. Slots read the heaps when the card runs their
+/// lists, lists sent earlier too, so a level with bytes only now (a finer one
+/// than shown: the copy fills it) waits until `number` has finished
+/// ([`published`]); one shown before then reads what the texture held there
+/// (zeros, or another texture's bytes of the same memory). A coarser level
+/// (or the same) is shown at once: its bytes were there already, and the
+/// copy writes over the finer ones. A later read of a texture puts aside what
+/// waited for an earlier one. Returns the slots to make again now.
+pub(crate) fn publish(uploads: &[Upload], number: u64) -> Vec<u64> {
+    let mut slots = Vec::new();
+    let mut waiting = publishing();
+    for u in uploads {
+        let (Some((address, found)), Some((_, _, shape))) = (u.publish, &u.from) else {
+            continue;
+        };
+        waiting.retain(|p| !Arc::ptr_eq(&p.1, &u.hosted));
+        let now = u.hosted.present.load(Relaxed);
+        if now == NEVER_READ || found >= now {
+            slots.extend(show_from(&u.hosted, shape, address, found));
+        } else {
+            waiting.push((number, u.hosted.clone(), shape.clone(), address, found));
+        }
+    }
+    slots
+}
+
+/// Submissions up to `finished` have finished: the levels waiting for them
+/// ([`publish`]) become the textures'. Returns the slots to make again.
+pub(crate) fn published(finished: u64) -> Vec<u64> {
+    let due: Vec<Publishing> = {
+        let mut waiting = publishing();
+        if waiting.is_empty() {
+            return Vec::new();
+        }
+        let (due, left) = std::mem::take(&mut *waiting).into_iter().partition(|p| p.0 <= finished);
+        *waiting = left;
+        due
+    };
+    due.into_iter()
+        .flat_map(|(_, hosted, shape, address, found)| show_from(&hosted, &shape, address, found))
+        .collect()
+}
+
+/// Whether a level found for `hosted` waits to become its ([`publish`]).
+fn publishing_for(hosted: &Arc<Hosted>) -> bool {
+    publishing().iter().any(|p| Arc::ptr_eq(&p.1, hosted))
 }
 
 /// Where the next look of [`filled_watch`] starts in [`LACKING`].
@@ -1349,7 +1431,8 @@ fn filled_watch() {
             done.push(address);
             continue;
         }
-        if present == NEVER_READ || hosted.queued.load(Relaxed) > 0 {
+        // (A level found and waiting to be shown, [`publish`], is not read again.)
+        if present == NEVER_READ || hosted.queued.load(Relaxed) > 0 || publishing_for(&hosted) {
             continue;
         }
         if complete_from(address, &shape) >= present {
@@ -3729,6 +3812,10 @@ pub(crate) struct Upload {
     /// The upload memory and the offset of its bytes, with the shape that
     /// lays them out; none: no copy.
     from: Option<(ID3D12Resource, u64, Arc<Shape>)>,
+    /// With a copy: the texture's address and the first level whose bytes the
+    /// read found all there, to show from once the copy is the card's
+    /// ([`publish`]).
+    publish: Option<(u64, u32)>,
 }
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Upload {}
@@ -3840,7 +3927,9 @@ pub(crate) fn take() -> Option<Drained> {
         {
             add(COPIES, f.parts.len() as u64);
         }
-        uploads.push(Upload { hosted: late.hosted.clone(), from });
+        let found = late.found.load(Relaxed);
+        let publish = (from.is_some() && found != NEVER_READ).then_some((late.address, found));
+        uploads.push(Upload { hosted: late.hosted.clone(), from, publish });
     }
     #[cfg(feature = "diagnostics")]
     add(DRAIN_US, began.elapsed().as_micros() as u64);

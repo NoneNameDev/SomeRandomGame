@@ -78,8 +78,8 @@ function Read-Options([string]$Ini) {
     if ($opt['perf_overlay'] -notin 'off', 'on') {
         throw "${Ini}: perf_overlay is off or on, not $($opt['perf_overlay'])"
     }
-    if ($opt['keep_drawn'] -notin 'default', 'mesh', '0') {
-        throw "${Ini}: keep_drawn is default, mesh or 0, not $($opt['keep_drawn'])"
+    if ($opt['keep_drawn'] -notin 'default', 'no-bake', 'vertex', 'mesh', 'all', '0') {
+        throw "${Ini}: keep_drawn is default, no-bake, vertex, mesh, all or 0, not $($opt['keep_drawn'])"
     }
     if ($opt['dlss_preset'] -notin 'default', 'a', 'b', 'c', 'd', 'e', 'f', 'j', 'k', 'm') {
         throw "${Ini}: dlss_preset is default or A/B/C/D/E/F/J/K/M, not $($opt['dlss_preset'])"

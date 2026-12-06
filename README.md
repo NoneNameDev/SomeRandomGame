@@ -26,12 +26,14 @@ In accordance with **Section 5 of the GNU General Public License v3.0**:
 #### 1. Bilingual WPF GUI Launcher — "Launcher for the Launcher" (`Larp.cmd`, `bin/gui.ps1`)
 - Standalone dark-themed Windows WPF configuration front-end for managing `larp` without editing `.ini` files by hand.
 - Instant **English / Russian** UI switcher (English default).
+- **Interactive Keyboard & Mouse Controls Editor (`bindings.ini`):** Live press-any-key / click-mouse / scroll-wheel binding capture for all 25 actions, secondary key support, conflict detection, 1:1 mouse aim sensitivity sliders, sprint mode selector, and PC/Default presets.
 - Full editor for all `options.ini` launch/memory/driver flags and all **97 `settings.ini` graphics options** (with live search and modified-only filter).
-- One-click hardware presets (e.g. **RTX 3060 · 60 FPS (DLSS K + FG 2x)**, **RTX 3060 · 30 FPS Native**, **Series X**).
+- One-click hardware presets (e.g. **RTX 3060 · 60 FPS (DLSS E + FG 2x)**, **RTX 3060 · 30 FPS Native**, **Series X**).
 - Built-in **NVIDIA Profile Inspector Fix (`0x001ABC0F = 0x40000000`)** manager: live status detection, one-click elevated apply, pre-launch reminder, and `.nip` export (`larp-nvidia-inspector.nip`).
 - Built-in upscaler library status check and wrapper for `configure.cmd`.
 
 #### 2. Runtime & D3D12 Layer Optimizations (`src/`)
+- **Deferred No-Bake Pipeline Pre-Creation (`pipeline/make.rs`):** Defers pre-creating previously drawn graphics pipelines until after the title builds its render phases (`drawn::late()`) and excludes decoration/bake pipelines by default (`LARP_KEEP_DRAWN=no-bake`), fixing black billboards, missing textures, and corrupted alpha/decal artifacts, plus extends watchdog heartbeat during world loading.
 - **Deferred Staged View Release (`descriptor/stage.rs`):** Retires staged descriptor slots and host resources only after the GPU fence clears all in-flight work, preventing GPU use-after-free / missing textures while gating per-slot null SRV writes behind the `diagnostics` feature in release builds.
 - **Global Barrier Deduplication (`barriers.rs`):** Deduplicates exact duplicate global barriers inside `Barrier()` calls without changing synchronization or access flags.
 - **Coalesced Copy Queue & Staging (`heapfeed.rs`, `staging.rs`, `host.rs`):**
@@ -72,11 +74,13 @@ In accordance with **Section 5 of the GNU General Public License v3.0**:
 | Output Resolution (`options.ini`) | `1664x936` | ~25% lower GPU & FSR FG overhead vs 1080p |
 | Frame Rate Cap | `30` | Stable 33.3 ms base → **60.0 FPS** with FG 2x |
 | Upscaler / Mode | `dlss` / `balanced` | Tensor Core upscaling |
-| DLSS Preset (`LARP_DLSS_PRESET`) | `k` | DLSS 4 Transformer — eliminates shadow & foliage shimmer |
+| DLSS Preset (`LARP_DLSS_PRESET`) | `e` | Fast CNN model on RTX 3060 (2–3× faster than Transformer `k` on Ampere) |
 | Frame Generation / Generator | `2x` / `fsr` | AMD FSR 3.1.6 FG works on RTX 20/30 alongside DLSS |
 | NVIDIA Reflex | `off` | Allows CPU/GPU overlap (+30–40% base FPS on 3060) |
 | `rt_dynamic_shadows` / `rt_lod_light_shadows` | `off` / `off` | Avoids per-frame dynamic BVH rebuilds & shadow flicker |
 | `bvh_quality` / `rt_directional` / `rt_local` | `low` / `low` / `low` | Lightweight RT shadow settings |
+| `global_illumination` / `reflection` / `volumetrics` | `low` / `low` / `low` | Keeps RTX 3060 under 33 ms base frame time |
+| `shadow_soft_shadows` / `shadow_grass` / `ssro` | `low` / `low` / `1` | Cuts heavy screen-space & shadow GPU overhead |
 | `lod_scale` / `small_cull_threshold` | `default` / `default` | Prevents shadow-caster LOD popping |
 | `stream_budget` / `card_budget` / `kept_max_mb` | `6000` / `10200` / `2560` | Keeps VRAM within 12 GB without missing textures |
 | `dsp_convolution` | `off` | Prevents reverb NaN audio silence |

@@ -138,8 +138,13 @@ impl Pending {
         // since makes it now; one asking later finds it released.
         // Local change: a graphics pipeline a draw of an earlier run asked
         // for (`drawn`) is made now and kept, so its first draw of this run
-        // finds it made instead of making it on the title's thread.
-        let wanted = !self.computes() && drawn::known().contains(&self.key);
+        // finds it made.
+        // Not before the title builds its render phases ([`drawn::late`]):
+        // made at the start with the rest, what they drew came out black.
+        let wanted = !self.computes()
+            && drawn::late()
+            && drawn::kept(self)
+            && drawn::known().contains(&self.key);
         let warming = !self.computes() && self.asked.load(Ordering::Relaxed) == u64::MAX && !wanted;
         let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
         if passed {
@@ -320,10 +325,12 @@ mod drawn {
     static FRESH: Mutex<(Vec<String>, Option<HashSet<String>>)> = Mutex::new((Vec::new(), None));
 
     /// The keys earlier runs' draws asked for; none with no cache folder or
-    /// with `LARP_KEEP_DRAWN=0`.
+    /// with `LARP_KEEP_DRAWN=0` / `off`.
     pub(super) fn known() -> &'static HashSet<String> {
         KNOWN.get_or_init(|| {
-            if std::env::var("LARP_KEEP_DRAWN").is_ok_and(|v| v.trim() == "0") {
+            if std::env::var("LARP_KEEP_DRAWN")
+                .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off"))
+            {
                 tracing::info!("pipelines: the drawn ones are not kept (LARP_KEEP_DRAWN=0)");
                 return HashSet::new();
             }
@@ -332,10 +339,68 @@ mod drawn {
             let known: HashSet<String> = listed.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect();
             tracing::info!(
                 kept = known.len(),
-                "pipelines: the graphics pipelines draws of earlier runs asked for are made at the start and kept"
+                "pipelines: the graphics pipelines draws of earlier runs asked for are deferred until render phases build"
             );
             known
         })
+    }
+
+    /// Which of the listed ones are made after render phases build and kept
+    /// (`LARP_KEEP_DRAWN`): `all` / `1`; `no-bake` (the default: not those of
+    /// the decoration bake, whose draws are made once while characters load);
+    /// `vertex` or `mesh` (only those with that first stage, never the bake's);
+    /// `0` or `off`, none. With all of them kept at startup, billboards,
+    /// characters' skin and decorations came out black.
+    pub(super) fn kept(p: &super::Pending) -> bool {
+        static MODE: OnceLock<String> = OnceLock::new();
+        let mode = MODE.get_or_init(|| {
+            let mode = std::env::var("LARP_KEEP_DRAWN")
+                .ok()
+                .map(|v| v.trim().to_ascii_lowercase())
+                .filter(|v| !v.is_empty() && v != "default")
+                .unwrap_or_else(|| "no-bake".into());
+            tracing::info!(mode, "pipelines: which of the drawn ones are kept (LARP_KEEP_DRAWN)");
+            mode
+        });
+        let mesh = p.shaders.iter().any(|s| s.stage == "mesh");
+        match mode.as_str() {
+            "all" | "1" => true,
+            "no-bake" => !p.lasting(),
+            "vertex" => !p.lasting() && !mesh,
+            "mesh" => !p.lasting() && mesh,
+            _ => false,
+        }
+    }
+
+    /// Whether the title has built its render phases
+    /// (`super::wait_until_all_made`): from then the listed ones are made
+    /// and kept.
+    static LATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    /// The listed ones the start's list named, until [`make_now`].
+    static DEFERRED: Mutex<Vec<std::sync::Arc<super::Pending>>> = Mutex::new(Vec::new());
+
+    pub(super) fn late() -> bool {
+        LATE.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// `p` is one to make and keep once the title's render phases are built.
+    pub(super) fn defer(p: &std::sync::Arc<super::Pending>) {
+        if !p.computes() && !late() && known().contains(&p.key) && kept(p) {
+            DEFERRED.lock().unwrap_or_else(|e| e.into_inner()).push(p.clone());
+        }
+    }
+
+    /// The title's render phases are built: queues the deferred ones, which
+    /// are made and kept from now; how many.
+    pub(super) fn make_now() -> usize {
+        LATE.store(true, std::sync::atomic::Ordering::Relaxed);
+        let deferred = std::mem::take(&mut *DEFERRED.lock().unwrap_or_else(|e| e.into_inner()));
+        for p in &deferred {
+            // Released at the start with its blob on disk: queued again.
+            p.warmed.store(false, std::sync::atomic::Ordering::Relaxed);
+            super::start(p, super::QUEUED);
+        }
+        deferred.len()
     }
 
     /// A draw asked for the pipeline with `key` for the first time in this run.
@@ -649,6 +714,7 @@ fn feeder() {
                     && (WAITING.load(Ordering::Relaxed) != 0
                         || IN_WAIT.load(Ordering::Relaxed) != 0
                         || AT_PHASES.load(Ordering::Relaxed)
+                        || LOADING_UNTIL.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|t| Instant::now() < t)
                         || feeds_always())
                 {
                     // SAFETY: the heartbeat of this build of the title
@@ -935,10 +1001,13 @@ fn listed() {
             let graphics = listed.graphics();
             let variant = graphics.as_ref().is_some_and(|g| target_sets.contains(&g.target_set()));
             let p = shared(Pending::new(shaders, graphics));
+            drawn::defer(&p);
             queue(&p);
             queued += 1;
             if variant {
-                queue(&shared(Pending::quad_of(&p)));
+                let quad = shared(Pending::quad_of(&p));
+                drawn::defer(&quad);
+                queue(&quad);
                 variants += 1;
             }
         }
@@ -985,6 +1054,10 @@ const HOLD_EMPTY: Duration = Duration::from_secs(3);
 /// fed meanwhile, [`feeder`]).
 static AT_PHASES: AtomicBool = AtomicBool::new(false);
 
+/// Until when the watchdog is fed after the render phases are built
+/// ([`wait_until_all_made`]): the world's load.
+static LOADING_UNTIL: Mutex<Option<Instant>> = Mutex::new(None);
+
 /// Returns when no pipeline is queued or being made: called on the
 /// title's thread where the title itself waits for all its pipeline jobs,
 /// at the end of the routine that builds its render phases
@@ -999,6 +1072,9 @@ static AT_PHASES: AtomicBool = AtomicBool::new(false);
 /// until the batch is made, the count at the top ([`progress`]).
 pub fn wait_until_all_made() {
     let began = Instant::now();
+    // Local addition: the pipelines draws of earlier runs asked for are
+    // made now and kept ([`drawn`]); the wait below is for them too.
+    let kept = drawn::make_now();
     let waiting = WAITING.load(Ordering::Relaxed);
     feeder();
     AT_PHASES.store(true, Ordering::Relaxed);
@@ -1006,8 +1082,13 @@ pub fn wait_until_all_made() {
         std::thread::sleep(Duration::from_millis(50));
     }
     AT_PHASES.store(false, Ordering::Relaxed);
+    // Local addition: the world's load follows, with no frame for its
+    // length; one run stood 22 s there and was ended by the title's
+    // watchdog. Fed for two minutes more.
+    *LOADING_UNTIL.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now() + Duration::from_secs(120));
     tracing::info!(
         queued_at_its_start = waiting,
+        drawn_ones_queued = kept,
         ms = began.elapsed().as_millis() as u64,
         "pipelines: the title's render phases are built, it was held until every queued pipeline was made"
     );

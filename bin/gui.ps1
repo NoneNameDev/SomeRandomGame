@@ -47,6 +47,7 @@ $I18N = @{
         preset_3060      = '★ RTX 3060 · 60 FPS (DLSS E + FG 2x)'
         preset_1080      = 'RTX 3060 · 30 FPS Native (No FG)'
         preset_fg        = '⚡ 720p · 60 FPS (DLSS Balanced + FG 2x)'
+        preset_auto      = '★ Auto-Detect PC'
         preset_qual      = '✦ Quality (Series X)'
         preset_reset     = '↺ Reset Graphics'
         tab_launch       = 'Launch & Memory'
@@ -184,9 +185,10 @@ $I18N = @{
         status_nolog     = 'Log file has not been created yet.'
         status_nobind    = 'bindings.ini not found.'
         status_libs_ref  = 'Library status refreshed.'
-        status_p3060     = 'Applied "RTX 3060 · 60 FPS" — 936p, DLSS Perf E, VRS On, 30 base × 2 FG, RT/Shadows/Tessellation Low.'
-        status_p1080     = 'Applied "RTX 3060 · 30 FPS Native" — 936p, DLSS Perf E, VRS On, FG Off, Reflex Off.'
-        status_pfg       = 'Applied "Max FPS · 720p" — 720p, DLSS Balanced E, VRS On, 30 base × 2 FG (lightest GPU & FG cost).'
+        status_pauto     = 'Auto-configured for {0} (~{1} GB VRAM) — {2}, {3}, {4}.'
+        status_p3060     = 'Applied "RTX 3060 · 60 FPS" — 936p, DLSS Balanced E, 30 base × 2 FG, safe RT/shadow defaults.'
+        status_p1080     = 'Applied "RTX 3060 · 30 FPS Native" — 936p, DLSS Balanced E, FG Off, Reflex Off.'
+        status_pfg       = 'Applied "Max FPS · 720p" — 720p, DLSS Balanced E, 30 base × 2 FG (lightest GPU & FG cost).'
         status_pqual     = 'Applied "Quality (Series X)" preset.'
         status_preset    = 'All graphics settings reset to default (click Save or PLAY).'
         err_no_exe       = "game_scarlett_master.exe not found in:`n{0}"
@@ -209,6 +211,7 @@ $I18N = @{
         preset_3060      = '★ RTX 3060 · 60 FPS (DLSS E + FG 2x)'
         preset_1080      = 'RTX 3060 · 30 FPS Натив (Без FG)'
         preset_fg        = '⚡ 720p · 60 FPS (DLSS Balanced + FG 2x)'
+        preset_auto      = '★ Авто-подбор под ПК'
         preset_qual      = '✦ Качество (Series X)'
         preset_reset     = '↺ Сброс графики'
         tab_launch       = 'Запуск и Память'
@@ -346,9 +349,10 @@ $I18N = @{
         status_nolog     = 'Лог ещё не создан.'
         status_nobind    = 'Файл bindings.ini не найден.'
         status_libs_ref  = 'Статус библиотек обновлён.'
-        status_p3060     = 'Применён «RTX 3060 · 60 FPS» — 936p, DLSS Perf E, VRS Вкл, 30 база × 2 FG, RT/Тени/Тесселяция Low.'
-        status_p1080     = 'Применён «RTX 3060 · 30 FPS Натив» — 936p, DLSS Perf E, VRS Вкл, FG Выкл, Reflex Выкл.'
-        status_pfg       = 'Применён «Макс. FPS · 720p» — 720p, DLSS Balanced E, VRS Вкл, 30 база × 2 FG (минимальная нагрузка GPU).'
+        status_pauto     = 'Авто-настройка для {0} (~{1} ГБ VRAM) — {2}, {3}, {4}.'
+        status_p3060     = 'Применён «RTX 3060 · 60 FPS» — 936p, DLSS Balanced E, 30 база × 2 FG, безопасные настройки RT/теней.'
+        status_p1080     = 'Применён «RTX 3060 · 30 FPS Натив» — 936p, DLSS Balanced E, FG Выкл, Reflex Выкл.'
+        status_pfg       = 'Применён «Макс. FPS · 720p» — 720p, DLSS Balanced E, 30 база × 2 FG (минимальная нагрузка GPU).'
         status_pqual     = 'Применён пресет «Качество (Series X)».'
         status_preset    = 'Все настройки графики сброшены на default (нажмите Сохранить или ИГРАТЬ).'
         err_no_exe       = "В указанной папке не найден game_scarlett_master.exe:`n{0}"
@@ -685,6 +689,7 @@ function Format-ValLabel([string]$v) {
         <Border Grid.Row="1" Background="{StaticResource BgCard}" BorderBrush="{StaticResource BorderSubtle}" BorderThickness="1" CornerRadius="8" Padding="10,8" Margin="0,0,0,12">
             <DockPanel LastChildFill="False">
                 <TextBlock x:Name="LblPresets" Text="Presets:" Foreground="{StaticResource FgDim}" VerticalAlignment="Center" Margin="2,0,10,0" FontWeight="SemiBold"/>
+                <Button x:Name="BtnPresetAuto" Content="Auto-Detect" Style="{StaticResource PresetButton}" BorderBrush="#3FB978"/>
                 <Button x:Name="BtnPreset3060" Content="RTX 3060" Style="{StaticResource PresetButton}" BorderBrush="#4F8BFF"/>
                 <Button x:Name="BtnPreset1080" Content="1080p" Style="{StaticResource PresetButton}"/>
                 <Button x:Name="BtnPresetFg" Content="60 FG" Style="{StaticResource PresetButton}"/>
@@ -774,6 +779,7 @@ $win.Title                         = T 'win_title'
 (Find-El 'BtnOpenDir').Content     = T 'btn_folder'
 (Find-El 'BtnOpenDir').ToolTip     = T 'btn_folder_tip'
 (Find-El 'LblPresets').Text        = T 'presets_lbl'
+(Find-El 'BtnPresetAuto').Content  = T 'preset_auto'
 (Find-El 'BtnPreset3060').Content  = T 'preset_3060'
 (Find-El 'BtnPreset1080').Content  = T 'preset_1080'
 (Find-El 'BtnPresetFg').Content    = T 'preset_fg'
@@ -1893,6 +1899,106 @@ $script:rtx3060LowGpu = @{
     water_quality = 'default'; water_tessellation_quality = 'default'; water_reflection_ssr = 'default'
     lod_scale = 'default'; small_cull_threshold = 'default'
 }
+
+function Detect-GpuInfo {
+    $bestName = 'GPU'
+    $bestVramMb = 8192
+    try {
+        $regRoot = 'HKLM:\SYSTEM\ControlSet001\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}'
+        $bestFound = 0L
+        foreach ($sub in (Get-ChildItem -Path $regRoot -ErrorAction SilentlyContinue)) {
+            if ($sub.PSChildName -notmatch '^\d{4}$') { continue }
+            $p = Get-ItemProperty -Path $sub.PSPath -ErrorAction SilentlyContinue
+            $desc = [string]$p.DriverDesc
+            if (-not $desc -or $desc -match 'Basic Display|Remote|Parsec|Virtual') { continue }
+            $bytes = 0L
+            if ($p.'HardwareInformation.qwMemorySize' -is [int64] -or $p.'HardwareInformation.qwMemorySize' -is [uint64]) {
+                $bytes = [int64]$p.'HardwareInformation.qwMemorySize'
+            } elseif ($p.'HardwareInformation.MemorySize' -is [byte[]] -and $p.'HardwareInformation.MemorySize'.Length -ge 4) {
+                $bytes = [BitConverter]::ToUInt32($p.'HardwareInformation.MemorySize', 0)
+            } elseif ($p.'HardwareInformation.MemorySize' -is [int] -or $p.'HardwareInformation.MemorySize' -is [int64]) {
+                $bytes = [int64]$p.'HardwareInformation.MemorySize'
+            }
+            if ($bytes -gt $bestFound) {
+                $bestFound = $bytes
+                $bestName = $desc.Trim()
+            }
+        }
+        if ($bestFound -gt 0) {
+            $bestVramMb = [int][Math]::Round($bestFound / 1MB)
+        } else {
+            $vc = Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue |
+                Where-Object { $_.Name -and $_.Name -notmatch 'Basic Display|Remote|Parsec|Virtual' } |
+                Sort-Object AdapterRAM -Descending | Select-Object -First 1
+            if ($vc) {
+                $bestName = $vc.Name.Trim()
+                if ($vc.AdapterRAM -gt 0) { $bestVramMb = [Math]::Max(4096, [int][Math]::Round($vc.AdapterRAM / 1MB)) }
+            }
+        }
+    } catch {}
+    $vendor = if ($bestName -match 'NVIDIA|GeForce|RTX|GTX') { 'nvidia' } elseif ($bestName -match 'AMD|Radeon') { 'amd' } elseif ($bestName -match 'Intel|Arc') { 'intel' } else { 'other' }
+    $nvGen = 0
+    if ($vendor -eq 'nvidia' -and $bestName -match 'RTX\s*(\d)\d{3}') { $nvGen = [int]$Matches[1] }
+    return @{ Name = $bestName; VramMb = $bestVramMb; VramGb = [Math]::Round($bestVramMb / 1024.0); Vendor = $vendor; NvGen = $nvGen }
+}
+
+(Find-El 'BtnPresetAuto').Add_Click({
+    $gpu = Detect-GpuInfo
+    # Reset all graphics settings to safe universal defaults first so no risky [untested] flags linger.
+    foreach ($it in $settingsItems) { Set-SettingValueUi $it.Key 'default' }
+    $chkDspOff.IsChecked = $true
+    $chkDiag.IsChecked = $false
+    Select-ComboByVal $cRate '30'
+    Select-ComboByVal $cKeepDrawn 'default'
+    Set-SettingValueUi 'motion_blur' 'off'
+    Set-SettingValueUi 'upscaler_sharpening' '0.2'
+    Set-SettingValueUi 'reflex' 'off'
+
+    # Scale console profile, resolution, and VRAM budgets to actual GPU VRAM
+    if ($gpu.VramMb -ge 15360) {
+        $console = 'x'
+        $res = if ($gpu.VramMb -ge 20480) { '2560x1440' } else { '1920x1080' }
+        Select-ComboByVal $cStreamBudget 'default'
+        Select-ComboByVal $cCardBudget 'default'
+        Select-ComboByVal $cKeptMax 'default'
+    } elseif ($gpu.VramMb -ge 10240) {
+        $console = 's'
+        $res = '1664x936'
+        Select-ComboByVal $cStreamBudget '6000'
+        Select-ComboByVal $cCardBudget '10200'
+        Select-ComboByVal $cKeptMax '3584'
+        Set-SettingValueUi 'rt_local_shadows' 'low'
+    } else {
+        $console = 's'
+        $res = '1280x720'
+        Select-ComboByVal $cStreamBudget '3500'
+        Select-ComboByVal $cCardBudget '6800'
+        Select-ComboByVal $cKeptMax '1536'
+        Set-SettingValueUi 'rt_local_shadows' 'low'
+    }
+    Select-ComboByVal $cConsole $console
+    Select-ComboByVal $cRes $res
+
+    # Pick upscaler & frame generator for GPU vendor/generation
+    $hasStreamline = Test-Path (Join-Path $binDir 'streamline\sl.interposer.dll')
+    if ($gpu.Vendor -eq 'nvidia') {
+        $up = 'dlss'
+        $preset = if ($gpu.NvGen -ge 4) { 'k' } else { 'e' }
+        $fgGen = if ($gpu.NvGen -ge 4 -and $hasStreamline) { 'dlss' } else { 'fsr' }
+    } else {
+        $up = 'fsr'
+        $preset = 'default'
+        $fgGen = 'fsr'
+    }
+    Select-ComboByVal $cDlssPreset $preset
+    Set-SettingValueUi 'upscaler' $up
+    Set-SettingValueUi 'upscaler_mode' 'balanced'
+    Set-SettingValueUi 'frame_generation' '2x'
+    Set-SettingValueUi 'frame_generator' $fgGen
+
+    $profLabel = if ($console -eq 'x') { 'Series X' } else { 'Series S' }
+    $lblStatus.Text = [string]::Format((T 'status_pauto'), $gpu.Name, $gpu.VramGb, "$profLabel $res", $up.ToUpperInvariant(), "FG 2x ($($fgGen.ToUpperInvariant()))")
+})
 
 (Find-El 'BtnPreset3060').Add_Click({
     Select-ComboByVal $cConsole 's'

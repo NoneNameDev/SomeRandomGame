@@ -465,7 +465,8 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
-        if waits_for_all() {
+        let cull = p.shaders.iter().any(|s| s.cull) && crate::cullfirst::on();
+        if waits_for_all() || cull {
             wait_for(p, frame);
         } else {
             wait(p, frame);

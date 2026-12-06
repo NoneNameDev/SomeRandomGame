@@ -101,6 +101,7 @@ mod memory;
 mod shadow;
 mod safecopy;
 mod staging;
+mod cullfirst;
 #[cfg(feature = "diagnostics")]
 mod nullviews;
 #[cfg(feature = "diagnostics")]

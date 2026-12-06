@@ -957,27 +957,39 @@ fn read_late(late: &Late, by_drain: bool) {
     }
 }
 
-/// Hands `late` to the texture thread, started at the first one. Without
-/// the thread the drain reads it.
+/// Hands `late` to the texture worker pool, started at the first one. Without
+/// workers the drain reads it.
 fn send_late(late: &Arc<Late>) {
-    static THREAD: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Arc<Late>>>>> = OnceLock::new();
-    let thread = THREAD.get_or_init(|| {
+    static POOL: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Arc<Late>>>>> = OnceLock::new();
+    let pool = POOL.get_or_init(|| {
         let (send, receive) = std::sync::mpsc::channel::<Arc<Late>>();
-        let work = move || {
-            crate::host::frame_thread();
-            for late in receive {
-                read_late(&late, false);
-            }
-        };
-        match std::thread::Builder::new().name("larp-textures".into()).spawn(work) {
-            Ok(_) => Some(Mutex::new(send)),
-            Err(e) => {
-                tracing::warn!("texture events: no texture thread, the drains read the textures' bytes: {e}");
-                None
+        let rx = Arc::new(Mutex::new(receive));
+        let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let workers = (cores / 4).clamp(2, 4);
+        let mut started = 0usize;
+        for i in 0..workers {
+            let rx = rx.clone();
+            let work = move || {
+                crate::host::frame_thread();
+                loop {
+                    let next = rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                    let Ok(late) = next else { break };
+                    read_late(&late, false);
+                }
+            };
+            if std::thread::Builder::new().name(format!("larp-textures-{i}")).spawn(work).is_ok() {
+                started += 1;
             }
         }
+        if started > 0 {
+            tracing::info!(workers = started, "texture events: parallel detiling workers started");
+            Some(Mutex::new(send))
+        } else {
+            tracing::warn!("texture events: no texture workers, the drains read the textures' bytes");
+            None
+        }
     });
-    if let Some(send) = thread {
+    if let Some(send) = pool {
         let _ = send.lock().unwrap_or_else(|e| e.into_inner()).send(late.clone());
     }
 }
@@ -993,6 +1005,9 @@ struct Queue {
     uploads: Vec<Pending>,
     /// Title slots the events wrote, to make at the drain.
     mirrors: Vec<u64>,
+    /// Title slots showing a texture whose levels with bytes changed, made
+    /// again at the drain after its copy (`LARP_FILLED_LEVELS`).
+    remakes: Vec<u64>,
     /// Title slots to make null at the drain if their host slot still shows
     /// that texture (its memory was released).
     unbind: Vec<(u64, Arc<Hosted>)>,
@@ -1244,7 +1259,7 @@ fn shown_from_levels(held: u32, present: u32, end: u32) -> u32 {
 
 const NEVER_READ: u32 = u32::MAX;
 const NONE_THERE: u32 = u32::MAX - 1;
-const WATCH_FRAMES: u64 = 8;
+const WATCH_FRAMES: u64 = 4;
 const WATCH_MOST: usize = 256;
 
 static LACKING: Mutex<std::collections::BTreeSet<u64>> = Mutex::new(std::collections::BTreeSet::new());
@@ -1278,7 +1293,7 @@ fn filled_read(late: &Late, before: u32) {
     let slots = slots_showing(late.address);
     crate::descriptor::stage::left(late.address, late.address + 1);
     FILLED[1].fetch_add(slots.len() as u64, Relaxed);
-    with_queue(|q| q.mirrors.extend(slots));
+    with_queue(|q| q.remakes.extend(slots));
 }
 
 fn filled_watch() {
@@ -3719,6 +3734,8 @@ pub(crate) struct Drained {
     pub(crate) unbind: Vec<(u64, Arc<Hosted>)>,
     pub(crate) uploads: Vec<Upload>,
     pub(crate) mirrors: Vec<u64>,
+    /// Slots made again whatever their record (`LARP_FILLED_LEVELS`).
+    pub(crate) remakes: Vec<u64>,
 }
 
 /// What waits for the submission about to start (`Host::texture_send`):
@@ -3744,7 +3761,7 @@ pub(crate) fn take() -> Option<Drained> {
     if filled_on() {
         filled_watch();
     }
-    let (pending, mirrors, unbind) = loop {
+    let (pending, mirrors, unbind, remakes) = loop {
         let unread: Vec<Arc<Late>> = with_queue(|q| {
             let unread = |p: &&Pending| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading);
             q.uploads.iter().filter(unread).map(|p| p.late.clone()).collect()
@@ -3756,11 +3773,16 @@ pub(crate) fn take() -> Option<Drained> {
             if q.uploads.iter().any(|p| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading)) {
                 return None;
             }
-            if q.uploads.is_empty() && q.mirrors.is_empty() && q.unbind.is_empty() {
+            if q.uploads.is_empty() && q.mirrors.is_empty() && q.unbind.is_empty() && q.remakes.is_empty() {
                 return Some(None);
             }
             q.bytes = 0;
-            Some(Some((std::mem::take(&mut q.uploads), std::mem::take(&mut q.mirrors), std::mem::take(&mut q.unbind))))
+            Some(Some((
+                std::mem::take(&mut q.uploads),
+                std::mem::take(&mut q.mirrors),
+                std::mem::take(&mut q.unbind),
+                std::mem::take(&mut q.remakes),
+            )))
         });
         match taken {
             Some(taken) => break taken?,
@@ -3789,7 +3811,7 @@ pub(crate) fn take() -> Option<Drained> {
     }
     #[cfg(feature = "diagnostics")]
     add(DRAIN_US, began.elapsed().as_micros() as u64);
-    Some(Drained { unbind, uploads, mirrors })
+    Some(Drained { unbind, uploads, mirrors, remakes })
 }
 
 /// The host state of the registry's textures after a drain.

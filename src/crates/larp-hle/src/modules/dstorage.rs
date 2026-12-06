@@ -34,6 +34,7 @@ use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use larp_formats::bcpack::{self, Tables};
 use larp_gpu::mips::Destination;
 
+mod destinations;
 mod stats;
 mod store;
 
@@ -395,6 +396,7 @@ fn release_report() {
 
 struct Lanes {
     lanes: HashMap<u64, Lane>,
+    destinations: destinations::Destinations,
     next_id: u64,
     /// Submission order over all queues.
     next_seq: u64,
@@ -460,6 +462,7 @@ fn scheduler() -> Option<&'static Scheduler> {
             Some(Scheduler {
                 lanes: Mutex::new(Lanes {
                     lanes: HashMap::new(),
+                    destinations: Default::default(),
                     next_id: 0,
                     next_seq: 0,
                     staged: 0,
@@ -599,7 +602,9 @@ impl Lanes {
     fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {
         self.staged -= job.staging;
         if let Some(lane) = self.lanes.get_mut(&job.lane) {
-            lane.running.remove(&job.seq);
+            if let Some(dest) = lane.running.remove(&job.seq) {
+                self.destinations.remove(dest);
+            }
             if let Err(hr) = result {
                 lane.failures.insert(job.seq, hr);
             }
@@ -706,12 +711,19 @@ fn close_lane(id: u64) {
         return;
     };
     let mut lanes = scheduler.lock();
-    let Some(lane) = lanes.lanes.get_mut(&id) else {
+    let Lanes { lanes: map, destinations, .. } = &mut *lanes;
+    let Some(lane) = map.get_mut(&id) else {
         return;
     };
     lane.closed = true;
-    lane.unsubmitted.clear();
-    lane.reads.clear();
+    for command in lane.unsubmitted.drain(..) {
+        if let Command::Read(r, _) = command {
+            destinations.remove(r.address_destination());
+        }
+    }
+    for (_, r, _, _) in lane.reads.drain(..) {
+        destinations.remove(r.address_destination());
+    }
     lane.statuses.clear(); // releases their arrays
     while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
         lanes = scheduler
@@ -762,14 +774,7 @@ pub fn destination_in_flight(at: usize, len: usize) -> bool {
     let Some(scheduler) = scheduler() else {
         return false;
     };
-    let end = at.saturating_add(len.max(1));
-    let meets = |d: Option<(usize, usize)>| d.is_some_and(|(a, n)| a < end && at < a.saturating_add(n.max(1)));
-    let lanes = scheduler.lock();
-    lanes.lanes.values().any(|l| {
-        l.unsubmitted.iter().any(|c| matches!(c, Command::Read(r, _) if meets(r.address_destination())))
-            || l.reads.iter().any(|r| meets(r.1.address_destination()))
-            || l.running.values().any(|&d| meets(d))
-    })
+    scheduler.lock().destinations.meets(at, len)
 }
 
 // Request options.
@@ -902,9 +907,13 @@ fn queue(this: QueueRef, command: Command) {
             .wait(lanes)
             .unwrap_or_else(|e| e.into_inner());
     }
-    let Some(lane) = lanes.lanes.get_mut(&id) else {
+    let Lanes { lanes: map, destinations, .. } = &mut *lanes;
+    let Some(lane) = map.get_mut(&id) else {
         return;
     };
+    if let Command::Read(r, _) = &command {
+        destinations.add(r.address_destination());
+    }
     lane.unsubmitted.push(command);
 }
 
@@ -1012,22 +1021,33 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
     // The store: a BCPack request from a file it holds is written from
     // there, through the same destination path as a decode.
     let wanted = store::wanted(request, file_id(request));
-    let stored = wanted.as_ref().and_then(|w| stats::timed(Phase::Store, || w.get()));
-    if let (Some(wanted), Some(stored)) = (&wanted, stored) {
-        let bytes = stored.bytes();
-        if store::check() {
-            let mut decoded = vec![0; size];
-            let n = with_unpacked_source(request, bc, |source| unpack(request, bc, tables, source, &mut decoded)).ok();
-            wanted.checked(request, bytes, n.map(|n| &decoded[..n]));
+    let found = wanted.as_ref().and_then(|w| stats::timed(Phase::Store, || w.find()));
+    if let (Some(wanted), Some(loc)) = (&wanted, found) {
+        // (`LARP_DSTORAGE_HIT_DIRECT`) Into a transient mip buffer, read the
+        // cached decoded bytes straight in without an intermediate copy.
+        if store::direct() && !store::check() && loc.decoded_len() <= size && matches!(into, Some(Destination::Buffer(_))) {
+            let read = stats::timed(Phase::Store, || {
+                into_destination(request, into, size, |out| wanted.fetch_into(loc, out).ok_or(INVALID_DATA))
+            });
+            if read.is_ok() {
+                return Ok(Served::Stored);
+            }
+        } else if let Some(stored) = stats::timed(Phase::Store, || wanted.fetch(loc)) {
+            let bytes = stored.bytes();
+            if store::check() {
+                let mut decoded = vec![0; size];
+                let n = with_unpacked_source(request, bc, |source| unpack(request, bc, tables, source, &mut decoded)).ok();
+                wanted.checked(request, bytes, n.map(|n| &decoded[..n]));
+            }
+            let n = bytes.len().min(size);
+            stats::timed(Phase::Write, || {
+                into_destination(request, into, size, |out| {
+                    out[..n].copy_from_slice(&bytes[..n]);
+                    Ok(n)
+                })
+            })?;
+            return Ok(Served::Stored);
         }
-        let n = bytes.len().min(size);
-        stats::timed(Phase::Write, || {
-            into_destination(request, into, size, |out| {
-                out[..n].copy_from_slice(&bytes[..n]);
-                Ok(n)
-            })
-        })?;
-        return Ok(Served::Stored);
     }
     let mut kept = None;
     with_unpacked_source(request, bc, |source| {

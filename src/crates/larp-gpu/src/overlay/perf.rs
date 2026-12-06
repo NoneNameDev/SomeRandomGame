@@ -74,7 +74,136 @@ pub(crate) fn second(busy_percent: f64, copied_mb: f64) {
     COPIED.store((copied_mb as f32).to_bits(), Ordering::Relaxed);
 }
 
+/// Last known back-buffer output dimensions packed as `(width << 32) | height`.
+static OUTPUT_SIZE: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn set_output_size(width: u32, height: u32) {
+    OUTPUT_SIZE.store((u64::from(width) << 32) | u64::from(height), Ordering::Relaxed);
+}
+
 pub(crate) use sampler::frame;
+
+mod sysinfo {
+    use std::sync::OnceLock;
+
+    pub(super) struct SystemInfo {
+        pub(super) gpu: String,
+        pub(super) cpu: String,
+        pub(super) total_ram: u64,
+        pub(super) target_res: Option<String>,
+    }
+
+    fn clean_spaces(s: &str) -> String {
+        s.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    fn shorten_gpu(raw: &str, vram_bytes: u64) -> String {
+        let mut s = raw
+            .replace("(R)", "")
+            .replace("(TM)", "")
+            .replace("Graphics", "")
+            .replace("Series", "");
+        s = clean_spaces(&s);
+        let gb = ((vram_bytes as f64) / f64::from(1u32 << 30)).round() as u64;
+        let suffix = if gb > 0 { format!(" ({gb} GB)") } else { String::new() };
+        let max_name = 30usize.saturating_sub(suffix.len());
+        if s.chars().count() > max_name {
+            for prefix in ["NVIDIA GeForce ", "AMD Radeon ", "Intel Arc ", "Intel "] {
+                if let Some(rest) = s.strip_prefix(prefix) {
+                    s = rest.to_string();
+                    break;
+                }
+            }
+        }
+        let trimmed: String = s.chars().take(max_name).collect();
+        format!("{}{suffix}", trimmed.trim_end())
+    }
+
+    fn cpu_brand() -> String {
+        #[cfg(target_arch = "x86_64")]
+        let raw = {
+            let max_ext = std::arch::x86_64::__cpuid(0x8000_0000).eax;
+            if max_ext >= 0x8000_0004 {
+                let mut bytes = [0u8; 48];
+                for (i, leaf) in [0x8000_0002u32, 0x8000_0003, 0x8000_0004].into_iter().enumerate() {
+                    let r = std::arch::x86_64::__cpuid(leaf);
+                    let dst = &mut bytes[i * 16..(i + 1) * 16];
+                    dst[0..4].copy_from_slice(&r.eax.to_le_bytes());
+                    dst[4..8].copy_from_slice(&r.ebx.to_le_bytes());
+                    dst[8..12].copy_from_slice(&r.ecx.to_le_bytes());
+                    dst[12..16].copy_from_slice(&r.edx.to_le_bytes());
+                }
+                let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+                String::from_utf8_lossy(&bytes[..end]).into_owned()
+            } else {
+                String::from("x86_64 CPU")
+            }
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let raw = String::from("CPU");
+
+        let mut s = raw
+            .replace("(R)", "")
+            .replace("(TM)", "")
+            .replace("Processor", "")
+            .replace("CPU", "");
+        if let Some(idx) = s.find(" @ ") {
+            s.truncate(idx);
+        }
+        if let Some(idx) = s.find(" with ") {
+            s.truncate(idx);
+        }
+        s = s
+            .split_whitespace()
+            .filter(|w| !w.ends_with("-Core") && *w != "Core")
+            .collect::<Vec<_>>()
+            .join(" ");
+        let threads = std::thread::available_parallelism().map_or(0, |n| n.get());
+        let suffix = if threads > 0 { format!(" ({threads}T)") } else { String::new() };
+        let max_name = 30usize.saturating_sub(suffix.len());
+        if s.chars().count() > max_name {
+            for prefix in ["AMD ", "Intel "] {
+                if let Some(rest) = s.strip_prefix(prefix) {
+                    s = rest.to_string();
+                    break;
+                }
+            }
+        }
+        let trimmed: String = s.chars().take(max_name).collect();
+        format!("{}{suffix}", trimmed.trim_end())
+    }
+
+    fn total_physical_ram() -> u64 {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        let mut status = MEMORYSTATUSEX {
+            dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+            ..unsafe { std::mem::zeroed() }
+        };
+        // SAFETY: properly sized MEMORYSTATUSEX out-pointer.
+        let ok = unsafe { GlobalMemoryStatusEx(&mut status) };
+        if ok != 0 { status.ullTotalPhys } else { 0 }
+    }
+
+    pub(super) fn get() -> &'static SystemInfo {
+        static INFO: OnceLock<SystemInfo> = OnceLock::new();
+        INFO.get_or_init(|| {
+            let gpu = crate::host::host()
+                .and_then(|h| h.adapter_info())
+                .map(|(name, vram)| shorten_gpu(&name, vram))
+                .unwrap_or_else(|| String::from("Unknown GPU"));
+            let target_res = std::env::var("LARP_RESOLUTION")
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("default"));
+            SystemInfo {
+                gpu,
+                cpu: cpu_brand(),
+                total_ram: total_physical_ram(),
+                target_res,
+            }
+        })
+    }
+}
 
 mod sampler {
     use std::collections::VecDeque;
@@ -83,11 +212,11 @@ mod sampler {
 
     use super::super::{Band, Panel, Row, Span, Tone};
     use crate::hostmem::{Place, Pool};
-    use super::{BUSY, COPIED, Ordering, PRESENTS, TOGGLES, toggles};
+    use super::{BUSY, COPIED, OUTPUT_SIZE, Ordering, PRESENTS, TOGGLES, sysinfo, toggles};
 
     /// The panel's width in characters. The graph has a bar for each three
     /// pixels of it before scaling ([`GRAPH`] frames).
-    const COLUMNS: u16 = 30;
+    const COLUMNS: u16 = 36;
     const GRAPH: usize = COLUMNS as usize * 4;
     /// How often the panel is made anew.
     const REFRESH: Duration = Duration::from_millis(250);
@@ -243,56 +372,58 @@ mod sampler {
     /// A pool with less than this on the card has no row of its own.
     const ROW_LEAST: u64 = 64 << 20;
 
-    /// The card's memory by the layer's pools, under the `VRAM` row: a bar
-    /// of the pools and the free space of the layer's heaps stacked,
-    /// largest first, and the memory no pool names after them, on a scale
-    /// whose whole width is the larger of `budget` and `used` (or of what
-    /// the pools hold), with a mark at the budget; then, largest first, a
-    /// row for each of these of [`ROW_LEAST`] or more, its name in its
-    /// colour and its size, with a bar of its share of the same scale
-    /// under it; the smaller ones, whatever they are, in one row.
+    /// Maximum individual VRAM pool rows shown; remaining pools collapse into "other pools".
+    const MAX_POOL_ROWS: usize = 5;
+
+    /// A horizontal divider line across the panel.
+    fn rule() -> Row {
+        Row { band: Band::Rule, spans: Vec::new() }
+    }
+
+    /// Compact VRAM breakdown: one stacked coloured bar with a budget mark,
+    /// followed by the top pools and a collapsed remainder (no redundant mini-bars).
     fn memory(rows: &mut Vec<Row>, budget: u64, used: u64) {
         let a = crate::hostmem::now();
         let mut parts: Vec<(&str, u64, [u8; 3])> =
             a.largest(Place::Card).into_iter().map(|(p, bytes)| (p.name(), bytes, colour(p))).collect();
         if a.free[Place::Card as usize] > 0 {
-            parts.push(("heaps' free space", a.free[Place::Card as usize], FREE));
+            parts.push(("heaps' free", a.free[Place::Card as usize], FREE));
         }
         parts.sort_by_key(|&(_, bytes, _)| std::cmp::Reverse(bytes));
         let named = a.total(Place::Card);
         let unnamed = used.saturating_sub(named);
         let scale = budget.max(used).max(named).max(1);
         let share = |bytes: u64| (u128::from(bytes) * u128::from(u16::MAX) / u128::from(scale)) as u16;
-        let meter = |parts: Vec<(u16, [u8; 3])>, mark: Option<u16>, thick: u8| Row {
-            band: Band::Meter { parts, mark, thick },
-            spans: Vec::new(),
-        };
         let stacked = parts.iter().map(|&(_, bytes, c)| (share(bytes), c)).chain([(share(unnamed), UNNAMED)]).collect();
-        rows.push(meter(stacked, Some(share(budget)), 4));
+        rows.push(Row {
+            band: Band::Meter { parts: stacked, mark: Some(share(budget)), thick: 4 },
+            spans: Vec::new(),
+        });
         if unnamed > 0 {
             let at = parts.iter().position(|p| p.1 < unnamed).unwrap_or(parts.len());
-            parts.insert(at, ("named by no pool", unnamed, UNNAMED));
+            parts.insert(at, ("driver / other", unnamed, UNNAMED));
         }
-        let small: u64 = parts.iter().filter(|p| p.1 < ROW_LEAST).map(|p| p.1).sum();
-        parts.retain(|p| p.1 >= ROW_LEAST);
-        if small > 0 {
-            parts.push(("the smaller ones", small, OTHER));
+        let mut other: u64 = 0;
+        let mut kept = Vec::with_capacity(MAX_POOL_ROWS + 1);
+        for item in parts {
+            if kept.len() < MAX_POOL_ROWS && item.1 >= ROW_LEAST {
+                kept.push(item);
+            } else {
+                other += item.1;
+            }
         }
-        for (name, bytes, c) in parts {
-            // The remainder's name in the panel's dim tone: its colour is
-            // dimmer, as its bar's place is.
-            let tone = if c == UNNAMED { Tone::Dim } else { Tone::Rgb(c) };
+        if other > 0 {
+            kept.push(("other pools", other, OTHER));
+        }
+        for (name, bytes, c) in kept {
+            let tone = if c == UNNAMED || c == OTHER { Tone::Dim } else { Tone::Rgb(c) };
             let spans = vec![span(0, name, tone), right(size(bytes), Tone::Text)];
             rows.push(Row { band: Band::Plain, spans });
-            rows.push(meter(vec![(share(bytes), c)], None, 2));
         }
     }
 
     impl Sampler {
         fn panel(&self) -> Panel {
-            // The title's frames: the last second's rate, large, and its
-            // frame time; after the rate, in brackets, what the swap chain
-            // was given while frame generation runs.
             let each = crate::dlssfg::generated_each();
             let shown = match (self.presents.front(), self.presents.back()) {
                 (Some(&(t0, c0)), Some(&(t1, c1))) if each > 0 && t1 > t0 => {
@@ -300,6 +431,36 @@ mod sampler {
                 }
                 _ => None,
             };
+            // Title bar: "LARP PERF" on left, game output resolution + FG badge on right.
+            let sys = sysinfo::get();
+            let res_tag = if let Some(res) = &sys.target_res {
+                res.clone()
+            } else {
+                let packed = OUTPUT_SIZE.load(Ordering::Relaxed);
+                let (out_w, out_h) = ((packed >> 32) as u32, packed as u32);
+                if out_w > 0 && out_h > 0 { format!("{out_w}x{out_h}") } else { String::new() }
+            };
+            let fg_tag = if each > 0 { format!("FG {}x", each + 1) } else { String::new() };
+            let badge = match (!res_tag.is_empty(), !fg_tag.is_empty()) {
+                (true, true) => format!("{res_tag}  {fg_tag}"),
+                (true, false) => res_tag,
+                (false, true) => fg_tag,
+                (false, false) => String::from("F9"),
+            };
+            let mut rows = vec![Row {
+                band: Band::Title,
+                spans: vec![
+                    span(0, "LARP PERF", Tone::Heading),
+                    right(badge, if each > 0 { Tone::Now } else { Tone::Value }),
+                ],
+            }];
+
+            // PC hardware specs (cached once).
+            rows.push(line("GPU", &sys.gpu, Tone::Text));
+            rows.push(line("CPU", &sys.cpu, Tone::Text));
+            rows.push(rule());
+
+            // Frame rate & frame time head + bar graph.
             let (mut n, mut sum) = (0u32, 0.0f32);
             for &ms in self.times.iter().rev() {
                 if sum >= RATE_OVER_MS {
@@ -325,10 +486,7 @@ mod sampler {
                 head.push(span(0, "-", Tone::Dim));
                 head.push(span(3, "fps", Tone::Dim));
             }
-            let mut rows = vec![Row { band: Band::Head, spans: head }];
-            // The frames' times, a bar each, the top of the graph the
-            // longest (at least 33.3 ms, a frame at 30 fps); one more than
-            // half again as long as the median is a hitch.
+            rows.push(Row { band: Band::Head, spans: head });
             let mut sorted: Vec<f32> = self.times.iter().copied().collect();
             sorted.sort_by(f32::total_cmp);
             let median = sorted.get(sorted.len() / 2).copied().unwrap_or(0.0);
@@ -341,13 +499,8 @@ mod sampler {
                     ((ms / top * 255.0).clamp(0.0, 255.0) as u8, tone)
                 })
                 .collect();
-            rows.push(Row {
-                band: Band::Bars(bars),
-                spans: Vec::new(),
-            });
-            // The last minute's frames: the slowest hundredth and the
-            // slowest thousandth of them, each as the mean of those
-            // frames' times (at least one frame), and the longest.
+            rows.push(Row { band: Band::Bars(bars), spans: Vec::new() });
+
             let mut slowest: Vec<f32> = self.minute.iter().copied().collect();
             slowest.sort_by(|a, b| b.total_cmp(a));
             let low = |share: f32| {
@@ -357,24 +510,27 @@ mod sampler {
             if slowest.len() >= LOWS_LEAST {
                 rows.push(line("1% low", rate_and_time(low(0.01)), Tone::Value));
                 rows.push(line("0.1% low", rate_and_time(low(0.001)), Tone::Value));
-                rows.push(line("longest", rate_and_time(slowest[0]), Tone::Dim));
+                let spike_tone = if slowest[0] > 100.0 { Tone::Fixed } else { Tone::Dim };
+                rows.push(line("longest", rate_and_time(slowest[0]), spike_tone));
             } else {
                 for label in ["1% low", "0.1% low", "longest"] {
                     rows.push(line(label, "-", Tone::Dim));
                 }
             }
-            // The card's last second, from the frame line.
             let [busy, copied] = [&BUSY, &COPIED].map(|v| f32::from_bits(v.load(Ordering::Relaxed)));
             if !busy.is_nan() {
-                rows.push(line("GPU", format!("{busy:.0}%  {copied:.0} MB/frame"), Tone::Value));
+                rows.push(line("GPU load", format!("{busy:.0}%  {copied:.1} MB/f"), Tone::Value));
             }
-            // Memory: the process's private memory in the PC's physical
-            // memory (`crate::host::private_resident`); the card's own memory in
-            // use, the target the layer aims to stay under
-            // (`crate::cardmem`) and the budget, then that memory by the
-            // layer's pools ([`memory`]); and the PC's memory shared with
-            // the card once it is used.
-            rows.push(line("RAM", format!("{:.1} GB", gb(crate::host::private_resident())), Tone::Value));
+
+            // Memory & VRAM section.
+            rows.push(rule());
+            let ram_used = gb(crate::host::private_resident());
+            let ram_text = if sys.total_ram > 0 {
+                format!("{ram_used:.1} / {:.0} GB", gb(sys.total_ram))
+            } else {
+                format!("{ram_used:.1} GB")
+            };
+            rows.push(line("RAM", ram_text, Tone::Value));
             if let Some(g) = crate::host::host().and_then(|h| h.video_memory_groups()) {
                 let over = |group: [u64; 4]| if group[1] > group[0] { Tone::Fixed } else { Tone::Value };
                 let target = crate::cardmem::figures().map_or(g[0][0], |f| f.target());
@@ -384,9 +540,9 @@ mod sampler {
                     rows.push(line("shared", format!("{:.1} / {:.1} GB", gb(g[1][1]), gb(g[1][0])), over(g[1])));
                 }
             }
-            // Host pipelines made and loaded so far; and, while any is being
-            // made, those being made now and those queued behind them (the
-            // queue's count holds both).
+
+            // Runtime / Pipelines section.
+            rows.push(rule());
             let [made, loaded, making, waiting] = crate::pipeline::host_counts();
             rows.push(line("pipelines", format!("{}", made + loaded), Tone::Value));
             if waiting > 0 {

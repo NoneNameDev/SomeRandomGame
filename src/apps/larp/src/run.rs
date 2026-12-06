@@ -226,9 +226,49 @@ fn bvh_builder(image: &larp_loader::LoadedImage, hash: &str) -> Result<()> {
 /// hooks, the imports, NGX and AMD's runtime on the host device); each of
 /// the two missing is said, and with neither the title is left as it is.
 fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
+    if !hook_upscaler(hash, image)? {
+        console_upscaler_size();
+    }
+    Ok(())
+}
+
+/// The output size the console's own FidelityFX upscaler (FSR4) is built
+/// for: its shipping tables hold only the fixed 1920x1080 Quality ones. At
+/// another output it says "Shipping FSR4 configuration mismatch:
+/// maxUpscaleSize must be 1920x1080" and the title then divides by zero
+/// (0xc0000094) right after the load.
+const CONSOLE_FSR_OUTPUT: (u32, u32) = (1920, 1080);
+
+/// The title's upscaler is left as it is ([`hook_upscaler`] placed nothing):
+/// on a Series S the title takes the console's FidelityFX path by itself
+/// (`larp_gpu::dlss`), whose code then runs, so the run's output size is
+/// made the one it is built for ([`CONSOLE_FSR_OUTPUT`]) and that is said.
+/// A Series X keeps its own upscaler (TAA2), at any size.
+fn console_upscaler_size() {
+    if larp_hle::console::current() != larp_hle::console::Console::SeriesS {
+        return;
+    }
+    let (w, h) = CONSOLE_FSR_OUTPUT;
+    if let Some(was) = larp_hle::settings::force_output_size(w, h) {
+        println!(
+            "resolution     the title's output size this run: {w}x{h} in place of {was}: without DLSS or FSR in its \
+             place a Series S runs the console's own FSR4, built for {w}x{h} alone (any other size stops the game \
+             at the load); DLSS or FSR (configure.cmd) or a Series X allows other sizes"
+        );
+        tracing::warn!(
+            size = format_args!("{w}x{h}"),
+            replaced = %was,
+            "resolution: the console's own upscaler runs (no DLSS or FSR in its place), which takes this size alone"
+        );
+    }
+}
+
+/// [`dlss`]: places the hooks; whether the title's FidelityFX calls now
+/// come to the layer (so the console's FidelityFX code never runs).
+fn hook_upscaler(hash: &str, image: &larp_loader::LoadedImage) -> Result<bool> {
     use larp_hle::dlss;
     if !dlss::wanted() {
-        return Ok(());
+        return Ok(false);
     }
     let not_used = |why: &str| {
         println!("dlss           not used: {why}");
@@ -237,7 +277,7 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
     const DLL: &str = "amd_fidelityfx_loader_xbox";
     let Some(mode) = larp_game::hooks::hooks(hash).and_then(|h| h.upscaler_mode) else {
         not_used("no hooks for this build (the upscaler's pick)");
-        return Ok(());
+        return Ok(false);
     };
     let imports = [
         ("ffxCreateContext", dlss::create_context as *const () as usize),
@@ -247,7 +287,7 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
     ];
     if let Some((missing, _)) = imports.iter().find(|(symbol, _)| image.bound_import(DLL, symbol).is_none()) {
         not_used(&format!("no import {missing}"));
-        return Ok(());
+        return Ok(false);
     }
     // Each upscaler readied by itself: one missing leaves the other.
     let mut ready = false;
@@ -265,7 +305,7 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
     }
     if !ready {
         not_used("neither DLSS nor FSR is there");
-        return Ok(());
+        return Ok(false);
     }
     // The imports first: only the FidelityFX path calls them, and it is not
     // taken until the pick is detoured. The console's FidelityFX code is
@@ -283,7 +323,7 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
             println!("dlss           {line}");
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 /// The debugging aids (README): scheduled stack dumps.

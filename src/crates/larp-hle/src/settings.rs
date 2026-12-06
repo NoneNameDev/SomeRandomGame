@@ -394,6 +394,24 @@ pub fn output_size() -> Option<(u32, u32)> {
     o.env.as_ref().map(|(_, v)| size_of(*v))
 }
 
+/// Makes this run's output size `width` x `height`, whatever the environment
+/// asked, before the title's first settings apply (the title makes its back
+/// buffers at that size; [`on_output`] sizes what must be sized from it
+/// then). What it replaced, said as the log says sizes: `None` where the run
+/// already had that size (or the settings are not loaded).
+pub fn force_output_size(width: u32, height: u32) -> Option<String> {
+    let mut guard = state();
+    let s = guard.as_mut()?;
+    let o = s.opts.iter_mut().find(|o| matches!(o.def.target, Target::OutputSize { .. }))?;
+    let was = match &o.env {
+        Some((_, v)) if size_of(*v) == (width, height) => return None,
+        Some((text, _)) => format!("{text} from {}", o.def.env.unwrap_or_default()),
+        None => "the title's own saved size".to_owned(),
+    };
+    o.env = Some((format!("{width}x{height}"), size(width, height)));
+    Some(was)
+}
+
 /// The title's settings manager is hooked: its apply always, its update's
 /// condition if `live` (else every change waits for the next start).
 pub fn hooked(manager: &'static SettingsManager, live: bool) {

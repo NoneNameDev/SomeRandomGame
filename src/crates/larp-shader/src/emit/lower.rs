@@ -13931,9 +13931,25 @@ impl<'a> Lower<'a> {
         // 14-25 frames in, in a minimap or shadow mesh draw; with every
         // loop cut at 64 it ran 90 frames. Raise them again once shaders
         // stop reading data that is not there yet.)
+        // `CS_ShadowTileBalanceRTCost` walks a shadow-tile index range that
+        // grows over a play session; hitting the generic 4,096 compute cap
+        // leaves remaining 16x16 tiles without ray-traced shadow work (blocky
+        // squares around characters and sunlit floors). Give only this shader
+        // 8x headroom (32,768 rounds, overridable via `LARP_TILE_BALANCE_CAP`).
+        const SHADOW_TILE_BALANCE: u64 = 0x7b2c_3c1d_b229_8f44;
         let limit = match super::loop_limit() {
             LOOP_LIMIT if self.s.pixel => 1 << 7,
             LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 1 << 8,
+            LOOP_LIMIT if super::by_hash::current_hash() == SHADOW_TILE_BALANCE => {
+                static CAP: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+                *CAP.get_or_init(|| {
+                    std::env::var("LARP_TILE_BALANCE_CAP")
+                        .ok()
+                        .and_then(|v| v.trim().parse::<u32>().ok())
+                        .filter(|&n| n >= 256)
+                        .unwrap_or(1 << 15)
+                })
+            }
             LOOP_LIMIT => 1 << 12,
             named => named,
         };

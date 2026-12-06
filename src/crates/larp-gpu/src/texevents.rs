@@ -1244,7 +1244,7 @@ fn shown_from_levels(held: u32, present: u32, end: u32) -> u32 {
 
 const NEVER_READ: u32 = u32::MAX;
 const NONE_THERE: u32 = u32::MAX - 1;
-const WATCH_FRAMES: u64 = 8;
+const WATCH_FRAMES: u64 = 4;
 const WATCH_MOST: usize = 256;
 
 static LACKING: Mutex<std::collections::BTreeSet<u64>> = Mutex::new(std::collections::BTreeSet::new());

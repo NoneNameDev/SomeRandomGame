@@ -21,3 +21,12 @@ bin/*.bak
 bin/larp-diag.exe
 bin/larp-perf.exe
 bin/larp-v2.exe
+# Local source snapshots / other forks kept beside the repo (not part of it)
+srcv2/
+Src3/
+src-old/
+src/Solution1/
+
+# Local debug launchers and builds
+bin/launch-*.ps1
+series-s-*.cmd

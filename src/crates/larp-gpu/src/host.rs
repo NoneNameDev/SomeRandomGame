@@ -4115,6 +4115,28 @@ impl ReadSettle {
 /// (copies of windows) that long before they are let go.
 const SWEEP_SETTLE_MS: u64 = 5000;
 
+/// Whether the sweep runs behind flights in the air, with no settle
+/// (`LARP_SWEEP_SETTLE` unset or not `1`). On a card that is never idle (the
+/// card's queue always holds a flight while the title is held back by it)
+/// the settle made every [`SWEEP_SETTLE_MS`] emptied the card's queue and
+/// gave one frame of 70-130 ms every five seconds. It is not needed: a copy
+/// the sweep lets go of is held by no list not yet reset (lists keep the
+/// copies they name until their flight has landed) and by no descriptor
+/// slot, and it is dropped only once every submission running at the sweep
+/// has finished (`retire`). `LARP_SWEEP_SETTLE=1`: the settle, as before.
+fn sweep_behind() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("LARP_SWEEP_SETTLE").is_none_or(|v| v != "1");
+        tracing::info!(
+            behind = on,
+            "submissions: the sweep of idle host copies runs behind flights without a settle \
+             (LARP_SWEEP_SETTLE=1: a settle every {SWEEP_SETTLE_MS} ms, as before)"
+        );
+        on
+    })
+}
+
 /// What the flights in the air may write ([`Line`]'s `written` and
 /// `by_copy`) as they were last changed, written under the line's lock
 /// ([`in_air_changed`]): the recording threads ask at every constant view,
@@ -8579,6 +8601,12 @@ impl Host {
         // one at every present).
         static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         if !behind {
+            sweep();
+            SWEPT.store(now_ms(), Ordering::Relaxed);
+        } else if sweep_behind() {
+            // Behind the flights, without a settle ([`sweep_behind`]): what
+            // the sweep lets go of is held by no list or slot, and goes only
+            // once the submissions running now have finished (`retire`).
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
         } else if now_ms() > SWEPT.load(Ordering::Relaxed) + SWEEP_SETTLE_MS {

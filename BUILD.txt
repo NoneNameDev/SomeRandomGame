@@ -1,1 +1,1 @@
-larp.exe optimized release build 2026-12-07 (14806528 bytes) from src/ as committed: texture levels shown once their copies ran, water reflections resolve skipped by default
+larp.exe optimized release build 2026-12-07 (14817280 bytes) from src/ as committed: sweep behind flights without a settle, alias pool shared under 9.5 GiB

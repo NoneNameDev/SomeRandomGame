@@ -4675,6 +4675,16 @@ impl<'a> Lower<'a> {
     fn max_min(&mut self, max: bool, a: V, b: V) -> V {
         let c = self.cur;
         let r = self.binary(if max { 35 } else { 36 }, a, b);
+        static MINMAX_NONZERO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let skip_nonzero = *MINMAX_NONZERO.get_or_init(|| {
+            std::env::var("LARP_MINMAX_NONZERO").ok().as_deref() != Some("0")
+        });
+        if skip_nonzero {
+            let nonzero = |k: Option<f32>| k.is_some_and(|k| k.to_bits() & 0x7FFF_FFFF != 0);
+            if nonzero(self.s.m.float_k(a)) || nonzero(self.s.m.float_k(b)) {
+                return r;
+            }
+        }
         let (ia, ib) = (self.as_int(a), self.as_int(b));
         let either = self.s.m.bin(c, Bin::Or, ia, ib);
         let magnitude = self.s.m.i32(0x7FFF_FFFF);
@@ -4795,6 +4805,18 @@ impl<'a> Lower<'a> {
     /// field that runs past bit 31 extends from bit 31, as the hardware
     /// does: the shift is arithmetic then.
     fn bfe(&mut self, a: V, off: V, width: V, signed: bool) -> V {
+        static BFE_NATIVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *BFE_NATIVE.get_or_init(|| std::env::var("LARP_BFE_NATIVE").ok().as_deref() != Some("0")) {
+            let c = self.cur;
+            let (k31, k32) = (self.s.m.i32(31), self.s.m.i32(32));
+            let off = self.s.m.bin(c, Bin::And, off, k31);
+            let i32t = self.s.t.i32;
+            let op = if signed { 51 } else { 52 };
+            let field = self.s.op(c, "tertiary.i32", Attr::ReadNone, i32t, op, &[width, off, a]);
+            let shifted = self.s.m.bin(c, if signed { Bin::AShr } else { Bin::LShr }, a, off);
+            let full = self.s.m.cmp(c, pred::IUGE, width, k32);
+            return self.s.m.select(c, full, shifted, field);
+        }
         let c = self.cur;
         let (k31, k32, zero, one, ones) = (
             self.s.m.i32(31),

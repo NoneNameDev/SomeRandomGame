@@ -959,39 +959,56 @@ fn read_late(late: &Late, by_drain: bool) {
 
 /// Hands `late` to the texture worker pool, started at the first one. Without
 /// workers the drain reads it.
+///
+/// Each worker has a queue of its own, and every read of one host texture goes to the same
+/// worker (by the texture's address, [`worker_of`]): its reads land in the order of its
+/// events. With one shared queue two reads of a texture could finish out of order, and
+/// `read_for_copy` then kept the first filled level of the earlier one while the copy of the
+/// later one wrote what its own bytes held: views started at levels that read black, and
+/// `LARP_FILLED_LEVELS` took the texture for filled and stopped looking at it (distant roads
+/// black or grey until the title touched the texture again). Different textures still detile
+/// side by side.
 fn send_late(late: &Arc<Late>) {
-    static POOL: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Arc<Late>>>>> = OnceLock::new();
+    type Senders = Vec<Mutex<std::sync::mpsc::Sender<Arc<Late>>>>;
+    static POOL: OnceLock<Option<Senders>> = OnceLock::new();
     let pool = POOL.get_or_init(|| {
-        let (send, receive) = std::sync::mpsc::channel::<Arc<Late>>();
-        let rx = Arc::new(Mutex::new(receive));
         let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
         let workers = (cores / 4).clamp(2, 4);
-        let mut started = 0usize;
+        let mut senders = Senders::new();
         for i in 0..workers {
-            let rx = rx.clone();
+            let (send, receive) = std::sync::mpsc::channel::<Arc<Late>>();
             let work = move || {
                 crate::host::frame_thread();
-                loop {
-                    let next = rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
-                    let Ok(late) = next else { break };
+                while let Ok(late) = receive.recv() {
                     read_late(&late, false);
                 }
             };
             if std::thread::Builder::new().name(format!("larp-textures-{i}")).spawn(work).is_ok() {
-                started += 1;
+                senders.push(Mutex::new(send));
             }
         }
-        if started > 0 {
-            tracing::info!(workers = started, "texture events: parallel detiling workers started");
-            Some(Mutex::new(send))
-        } else {
+        if senders.is_empty() {
             tracing::warn!("texture events: no texture workers, the drains read the textures' bytes");
             None
+        } else {
+            tracing::info!(
+                workers = senders.len(),
+                "texture events: parallel detiling workers started, each texture's reads on one of them, in order"
+            );
+            Some(senders)
         }
     });
-    if let Some(send) = pool {
-        let _ = send.lock().unwrap_or_else(|e| e.into_inner()).send(late.clone());
+    if let Some(senders) = pool {
+        let at = worker_of(Arc::as_ptr(&late.hosted) as usize, senders.len());
+        let _ = senders[at].lock().unwrap_or_else(|e| e.into_inner()).send(late.clone());
     }
+}
+
+/// The worker (of `workers`) that reads the host texture at `address`: always the same one
+/// for one texture. The address is mixed first, for allocations are aligned.
+fn worker_of(address: usize, workers: usize) -> usize {
+    let mixed = (address as u64 >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32;
+    (mixed % workers.max(1) as u64) as usize
 }
 
 struct Arena {
@@ -1296,6 +1313,22 @@ fn filled_read(late: &Late, before: u32) {
     with_queue(|q| q.remakes.extend(slots));
 }
 
+/// Where the next look of [`filled_watch`] starts in [`LACKING`].
+static WATCH_CURSOR: AtomicU64 = AtomicU64::new(0);
+
+/// The addresses of `lacking` one look of [`filled_watch`] takes: [`WATCH_MOST`] of them from
+/// `cursor` on, round to the start, and `cursor` moved past them. Taking the first ones each
+/// time left the textures past them unseen for good while the first ones stayed lacking (a
+/// texture whose finer levels never come keeps its place at the front): their views stayed at
+/// coarse levels.
+fn watch_turn(lacking: &std::collections::BTreeSet<u64>, cursor: &AtomicU64) -> Vec<u64> {
+    let from = cursor.load(Relaxed);
+    let turn: Vec<u64> = lacking.range(from..).chain(lacking.range(..from)).copied().take(WATCH_MOST).collect();
+    let next = turn.last().map_or(0, |&last| last.wrapping_add(1));
+    cursor.store(next, Relaxed);
+    turn
+}
+
 fn filled_watch() {
     static LAST: AtomicU64 = AtomicU64::new(0);
     let frame = crate::frame::current();
@@ -1303,7 +1336,7 @@ fn filled_watch() {
     if frame < last + WATCH_FRAMES || LAST.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
         return;
     }
-    let addresses: Vec<u64> = lacking().iter().copied().take(WATCH_MOST).collect();
+    let addresses = watch_turn(&lacking(), &WATCH_CURSOR);
     let mut done = Vec::new();
     for address in addresses {
         let Some((shape, hosted)) = with_registry(|r| r.entries.get(&address).map(|e| (e.shape.clone(), e.hosted.clone())))
@@ -5038,6 +5071,49 @@ pub mod mips {
                 "  mip slot {index} reversed {reversals} times ({all} since the start): {w}x{h} format {format} {levels} \
                  levels; last events (+n load to n levels, -n drop, =n no change, ?n asked, @frame) {history}"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod worker_tests {
+    use super::{WATCH_MOST, watch_turn, worker_of};
+
+    /// Successive looks go round the whole set, also while the first entries stay in it.
+    #[test]
+    fn the_filled_watch_goes_round_every_lacking_texture() {
+        use std::sync::atomic::AtomicU64;
+        let lacking: std::collections::BTreeSet<u64> = (0..(WATCH_MOST as u64 * 3 + 7)).map(|k| k * 0x1000).collect();
+        let cursor = AtomicU64::new(0);
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..4 {
+            let turn = watch_turn(&lacking, &cursor);
+            assert!(turn.len() <= WATCH_MOST);
+            seen.extend(turn);
+        }
+        assert_eq!(seen, lacking);
+        // a set smaller than one look is taken whole, every time
+        let few: std::collections::BTreeSet<u64> = [5, 9, 12].into();
+        let cursor = AtomicU64::new(9);
+        assert_eq!(watch_turn(&few, &cursor), vec![9, 12, 5]);
+        // (the cursor is now past 5: the next look starts at 9 again)
+        assert_eq!(watch_turn(&few, &cursor), vec![9, 12, 5]);
+    }
+
+    /// One texture always goes to one worker (its reads stay in order), and aligned
+    /// addresses still spread over every worker.
+    #[test]
+    fn a_texture_keeps_its_worker_and_textures_spread() {
+        for workers in 1..=4 {
+            let mut seen = vec![false; workers];
+            for k in 0..256usize {
+                let address = 0x1_2340_0000 + k * 0x140;
+                let at = worker_of(address, workers);
+                assert!(at < workers);
+                assert_eq!(at, worker_of(address, workers));
+                seen[at] = true;
+            }
+            assert!(seen.iter().all(|&s| s), "{workers} workers: {seen:?}");
         }
     }
 }

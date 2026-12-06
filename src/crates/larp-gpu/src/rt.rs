@@ -2582,7 +2582,9 @@ fn host_inputs(
         } else {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL
         },
-        Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(flags as i32),
+        Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(
+            fast_trace_flags(fast_trace(), top, flags) as i32,
+        ),
         NumDescs: if top { count } else { geometries.len() as u32 },
         DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
         Anonymous: if top {
@@ -2591,6 +2593,36 @@ fn host_inputs(
             D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { pGeometryDescs: geometries.as_ptr() }
         },
     }
+}
+
+/// `LARP_RT_FAST_TRACE` (1 by default): 0 the title's flags; 1 `PREFER_FAST_TRACE` on
+/// top levels and on bottom levels built without `ALLOW_UPDATE` (never refitted); 2 on every
+/// build. Said once.
+fn fast_trace() -> u8 {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode: u8 =
+            std::env::var("LARP_RT_FAST_TRACE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1).min(2);
+        let what = [
+            "off (the title's build flags)",
+            "PREFER_FAST_TRACE on top levels and never-refitted bottom levels",
+            "PREFER_FAST_TRACE on every build",
+        ];
+        tracing::info!(mode, "host ray tracing: LARP_RT_FAST_TRACE {}", what[mode as usize]);
+        mode
+    })
+}
+
+/// `flags` (the title's) under [`fast_trace`] `mode`: `PREFER_FAST_TRACE` in place of
+/// `PREFER_FAST_BUILD` (the two exclude each other); `ALLOW_UPDATE`, `ALLOW_COMPACTION`,
+/// `MINIMIZE_MEMORY` and `PERFORM_UPDATE` as asked.
+fn fast_trace_flags(mode: u8, top: bool, flags: u32) -> u32 {
+    let on = match mode {
+        1 => top || flags & 0x1 == 0,
+        2 => true,
+        _ => false,
+    };
+    if on { flags & !0x8 | 0x4 } else { flags }
 }
 
 /// In place of the DLL's `GetRaytracingAccelerationStructurePrebuildInfo(inputs, stream,

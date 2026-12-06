@@ -38,7 +38,7 @@ $I18N = @{
         state_ready      = 'Ready'
         state_running    = 'Running'
         btn_log          = 'Log'
-        btn_log_tip      = 'Open logs\play.log'
+        btn_log_tip      = 'Show logs\play.log in Explorer (for sharing logs)'
         btn_keys         = 'Controls'
         btn_keys_tip     = 'Open Keyboard & Mouse bindings tab'
         btn_folder       = 'Folder'
@@ -157,7 +157,7 @@ $I18N = @{
         t_open_opt       = 'Open options.ini'
         t_open_set       = 'Open settings.ini'
         t_open_bind      = 'Open bindings.ini'
-        t_open_log       = 'Open logs\play.log'
+        t_open_log       = 'Show logs\play.log in Explorer'
         t_nvprofile      = 'Apply NVIDIA Inspector Fix (Admin)'
         t_export_nip     = 'Export .nip for Profile Inspector'
         t_refresh_libs   = 'Refresh Library Status'
@@ -202,7 +202,7 @@ $I18N = @{
         state_ready      = 'Готов'
         state_running    = 'Запущена'
         btn_log          = 'Лог'
-        btn_log_tip      = 'Открыть logs\play.log'
+        btn_log_tip      = 'Показать logs\play.log в Проводнике (удобно отправлять логи)'
         btn_keys         = 'Управление'
         btn_keys_tip     = 'Перейти к настройке клавиш и мыши'
         btn_folder       = 'Папка'
@@ -321,7 +321,7 @@ $I18N = @{
         t_open_opt       = 'Открыть options.ini'
         t_open_set       = 'Открыть settings.ini'
         t_open_bind      = 'Открыть bindings.ini'
-        t_open_log       = 'Открыть logs\play.log'
+        t_open_log       = 'Показать logs\play.log в Проводнике'
         t_nvprofile      = 'Применить фикс NVIDIA Inspector (Админ)'
         t_export_nip     = 'Экспорт .nip для Profile Inspector'
         t_refresh_libs   = 'Обновить статус библиотек'
@@ -1849,7 +1849,24 @@ function Add-ToolBtn([string]$Title, [scriptblock]$Action) {
 Add-ToolBtn (T 't_open_opt')    { Start-Process notepad.exe -ArgumentList "`"$ini`"" }
 Add-ToolBtn (T 't_open_set')    { if ($settingsPath) { Start-Process notepad.exe -ArgumentList "`"$settingsPath`"" } }
 Add-ToolBtn (T 't_open_bind')   { $f = Join-Path $here 'bindings.ini'; if (Test-Path -LiteralPath $f) { Start-Process notepad.exe -ArgumentList "`"$f`"" } }
-Add-ToolBtn (T 't_open_log')    { $f = Join-Path $here 'logs\play.log'; if (Test-Path -LiteralPath $f) { Start-Process notepad.exe -ArgumentList "`"$f`"" } }
+function Open-LogsFolder {
+    $logsDir = Join-Path $here 'logs'
+    $playLog = Join-Path $logsDir 'play.log'
+    if (Test-Path -LiteralPath $playLog) {
+        Start-Process explorer.exe -ArgumentList "/select,`"$playLog`""
+    } elseif (Test-Path -LiteralPath $logsDir) {
+        $latest = Get-ChildItem -LiteralPath $logsDir -Filter '*.log' -File -ErrorAction SilentlyContinue |
+            Sort-Object LastWriteTime -Descending | Select-Object -First 1
+        if ($latest) {
+            Start-Process explorer.exe -ArgumentList "/select,`"$($latest.FullName)`""
+        } else {
+            Start-Process explorer.exe -ArgumentList "`"$logsDir`""
+        }
+    } else {
+        $lblStatus.Text = T 'status_nolog'
+    }
+}
+Add-ToolBtn (T 't_open_log')    { Open-LogsFolder }
 Add-ToolBtn (T 't_nvprofile')   { Invoke-NvProfileFix | Out-Null }
 Add-ToolBtn (T 't_export_nip')  { Export-NvInspectorProfile }
 Add-ToolBtn (T 't_refresh_libs') { Refresh-LibraryStatus; Refresh-NvProfileStatus | Out-Null; $lblStatus.Text = T 'status_libs_ref' }
@@ -2136,7 +2153,7 @@ function Save-All {
     return $true
 }
 
-(Find-El 'BtnOpenLog').Add_Click({ $f = Join-Path $here 'logs\play.log'; if (Test-Path -LiteralPath $f) { Start-Process notepad.exe -ArgumentList "`"$f`"" } else { $lblStatus.Text = T 'status_nolog' } })
+(Find-El 'BtnOpenLog').Add_Click({ Open-LogsFolder })
 (Find-El 'BtnOpenBindings').Add_Click({ (Find-El 'MainTabs').SelectedItem = (Find-El 'TabControls') })
 (Find-El 'BtnOpenDir').Add_Click({ Start-Process explorer.exe -ArgumentList "`"$here`"" })
 

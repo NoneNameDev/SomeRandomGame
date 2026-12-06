@@ -475,16 +475,33 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
-        let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let workers = std::env::var("LARP_DSTORAGE_WORKERS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&n| (1..=64).contains(&n))
+            .unwrap_or_else(|| (cores / 2).clamp(4, 12));
         let started = (0..workers)
             .filter(|i| {
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
-                    .spawn(|| work(scheduler))
+                    .spawn(|| {
+                        // Keep background asset decompression & mip detiling below
+                        // the title's render/recording and submission threads so
+                        // streaming bursts do not cause frame-time spikes.
+                        // SAFETY: a plain call on our own thread.
+                        unsafe {
+                            use windows_sys::Win32::System::Threading::{
+                                GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                            };
+                            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                        }
+                        work(scheduler)
+                    })
                     .is_ok()
             })
             .count();
-        tracing::debug!(workers = started, "dstorage: workers");
+        tracing::info!(workers = started, cores, "dstorage: workers started (below-normal priority)");
         WORKERS.store(started as u64, std::sync::atomic::Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(stats::report);

@@ -5191,6 +5191,14 @@ struct RelayFetch {
 /// [`late_helper`].
 fn relay_worker() {
     frame_thread();
+    // Keep GPU flight landing above normal so completed submissions release
+    // descriptors, staging arenas, and readbacks immediately without stalling
+    // the submitting thread behind background workers.
+    // SAFETY: a plain call on our own thread.
+    unsafe {
+        use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    }
     let Some(host) = host() else {
         return;
     };

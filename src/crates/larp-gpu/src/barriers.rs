@@ -736,19 +736,41 @@ impl Read {
         stats::add(stats::ANY_ACCESS, u64::from(self.any_access));
     }
 
-    /// Deduplicates exact identical global barriers within a single `Barrier`
-    /// call without altering any distinct sync/access semantics.
+    /// Deduplicates identical and strictly subsumed global barriers within a
+    /// single `Barrier` call without relaxing any sync/access semantics.
     fn coalesce(&mut self) {
         if self.kept.len() <= 1 {
             return;
         }
+        fn sync_covers(wide: u32, narrow: u32) -> bool {
+            (wide & SYNC_ALL != 0) || ((narrow & SYNC_ALL == 0) && (narrow & !wide == 0))
+        }
+        fn access_covers(wide: u32, narrow: u32) -> bool {
+            wide == ACCESS_COMMON
+                || (narrow != ACCESS_COMMON && narrow != ACCESS_NO_ACCESS && (narrow & !wide == 0))
+        }
+        fn covers(a: Global, b: Global) -> bool {
+            sync_covers(a.sync[0], b.sync[0])
+                && sync_covers(a.sync[1], b.sync[1])
+                && access_covers(a.access[0], b.access[0])
+                && access_covers(a.access[1], b.access[1])
+        }
         let mut out_len = 0usize;
         for i in 0..self.kept.len() {
             let g = self.kept[i];
-            if !self.kept[..out_len].contains(&g) {
-                self.kept[out_len] = g;
-                out_len += 1;
+            if self.kept[..out_len].iter().any(|&prev| covers(prev, g)) {
+                continue;
             }
+            // Drop any earlier kept entry strictly subsumed by `g`.
+            let mut keep = 0usize;
+            for j in 0..out_len {
+                if !covers(g, self.kept[j]) {
+                    self.kept[keep] = self.kept[j];
+                    keep += 1;
+                }
+            }
+            self.kept[keep] = g;
+            out_len = keep + 1;
         }
         self.kept.truncate(out_len);
     }

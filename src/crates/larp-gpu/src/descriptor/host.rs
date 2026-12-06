@@ -62,12 +62,6 @@ pub(crate) struct HostHeap {
     /// (`larp_shader::emit::SLOT_STRIDES`): an upload buffer of
     /// `SLOT_STRIDES_COUNT` dwords, its GPU address and its mapping.
     strides: Option<(ID3D12Resource, u64, usize)>,
-    /// Last dword written to each slot of `strides`, avoiding redundant
-    /// write-combined volatile writes when a slot's stride is unchanged.
-    strides_held: Box<[std::sync::atomic::AtomicU32]>,
-    /// Lock-free bitset mirroring `buffers`: lets non-buffer (texture) slot
-    /// updates skip `self.buffers.lock()` on the common path.
-    is_buffer: Box<[std::sync::atomic::AtomicU64]>,
     /// View heaps: the bytes (0, 4, 8 or 12) by which the raw buffer view
     /// at each host slot begins before the console's view it was made from
     /// (`larp_shader::emit::SLOT_SHIFTS`; 0 for any other view), written
@@ -468,16 +462,6 @@ impl HostHeap {
             next: Mutex::new((0, (0..dynamic).map(|at| at < fixed).collect())),
             free: std::sync::atomic::AtomicU32::new(dynamic.saturating_sub(fixed)),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
-            strides_held: if strides.is_some() {
-                (0..larp_shader::emit::SLOT_STRIDES_COUNT as usize)
-                    .map(|_| std::sync::atomic::AtomicU32::new(0))
-                    .collect()
-            } else {
-                Box::new([])
-            },
-            is_buffer: (0..((count as usize).div_ceil(64)))
-                .map(|_| std::sync::atomic::AtomicU64::new(0))
-                .collect(),
             strides,
             shifts,
             buffers: Mutex::default(),
@@ -1239,41 +1223,18 @@ impl HostHeap {
             _ => {}
         }
         let stride = view.and_then(view_stride);
-        let stride_val = stride.unwrap_or(0);
         if let Some((_, _, data)) = &self.strides
             && index < larp_shader::emit::SLOT_STRIDES_COUNT
         {
-            let write_wc = match self.strides_held.get(index as usize) {
-                Some(held) => held.swap(stride_val, std::sync::atomic::Ordering::Relaxed) != stride_val,
-                None => true,
-            };
-            if write_wc {
-                // SAFETY: inside the mapping; shaders read it while we write (a
-                // dword, either value is one the slot had).
-                unsafe { (*data as *mut u32).add(index as usize).write_volatile(stride_val) };
-            }
-        }
-        let word = (index as usize) >> 6;
-        let bit = 1u64 << (index & 63);
-        if stride.is_none()
-            && self
-                .is_buffer
-                .get(word)
-                .is_some_and(|w| w.load(std::sync::atomic::Ordering::Relaxed) & bit == 0)
-        {
-            return;
+            // SAFETY: inside the mapping; shaders read it while we write (a
+            // dword, either value is one the slot had).
+            unsafe { (*data as *mut u32).add(index as usize).write_volatile(stride.unwrap_or(0)) };
         }
         let mut buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
         let was = if stride.is_some() {
-            if let Some(w) = self.is_buffer.get(word) {
-                w.fetch_or(bit, std::sync::atomic::Ordering::Relaxed);
-            }
             buffers.insert(index);
             true
         } else {
-            if let Some(w) = self.is_buffer.get(word) {
-                w.fetch_and(!bit, std::sync::atomic::Ordering::Relaxed);
-            }
             buffers.remove(&index)
         };
         if was {

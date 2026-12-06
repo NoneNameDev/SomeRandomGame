@@ -1,0 +1,23 @@
+# Build outputs
+src/target/
+**/target/
+
+# Runtime caches, saves, logs, local UI state
+cache/
+data/
+logs/
+gui.json
+game-dir.txt
+bindings.my-draft.ini
+backup-v1/
+
+# Proprietary upscaler DLLs (downloaded via Larp.cmd / configure.cmd)
+bin/dlss/
+bin/fsr/
+bin/streamline/
+
+# Local backup / extra debug binaries
+bin/*.bak
+bin/larp-diag.exe
+bin/larp-perf.exe
+bin/larp-v2.exe

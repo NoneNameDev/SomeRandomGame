@@ -1,0 +1,10 @@
+[env]
+# Tracy's client (`larp-tracy`, feature `tracy`) without call stacks: the
+# layer asks for none, and on Windows their set-up loads every module's
+# symbols through DbgHelp and changes `_NT_SYMBOL_PATH`.
+TRACY_CLIENT_SYS_CXXFLAGS = "-DTRACY_NO_CALLSTACK"
+
+[target.x86_64-pc-windows-msvc]
+# Enable native CPU instructions (AVX2/FMA/BMI2) for local builds (detiling,
+# BCpack decoding, hashing, command recording).
+rustflags = ["-C", "target-cpu=native"]

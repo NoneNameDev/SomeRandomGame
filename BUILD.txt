@@ -1,0 +1,1 @@
+larp.exe optimized release build 2026-12-06 17:26:16 (14509568 bytes; native CPU + Thin LTO + larp-gpu & 60 FPS FG pacing fixes)

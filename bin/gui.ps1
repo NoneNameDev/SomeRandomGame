@@ -44,9 +44,9 @@ $I18N = @{
         btn_folder       = 'Folder'
         btn_folder_tip   = 'Open larp folder'
         presets_lbl      = 'Presets:'
-        preset_3060      = '★ RTX 3060 · 60 FPS (936p + VRS + FG 2x)'
+        preset_3060      = '★ RTX 3060 · 60 FPS (DLSS E + FG 2x)'
         preset_1080      = 'RTX 3060 · 30 FPS Native (No FG)'
-        preset_fg        = '⚡ Max FPS · 720p (60 FPS Locked)'
+        preset_fg        = '⚡ 720p · 60 FPS (DLSS Balanced + FG 2x)'
         preset_qual      = '✦ Quality (Series X)'
         preset_reset     = '↺ Reset Graphics'
         tab_launch       = 'Launch & Memory'
@@ -206,9 +206,9 @@ $I18N = @{
         btn_folder       = 'Папка'
         btn_folder_tip   = 'Открыть папку larp'
         presets_lbl      = 'Пресеты:'
-        preset_3060      = '★ RTX 3060 · 60 FPS (936p + VRS + FG 2x)'
+        preset_3060      = '★ RTX 3060 · 60 FPS (DLSS E + FG 2x)'
         preset_1080      = 'RTX 3060 · 30 FPS Натив (Без FG)'
-        preset_fg        = '⚡ Макс. FPS · 720p (Стаб. 60 FPS)'
+        preset_fg        = '⚡ 720p · 60 FPS (DLSS Balanced + FG 2x)'
         preset_qual      = '✦ Качество (Series X)'
         preset_reset     = '↺ Сброс графики'
         tab_launch       = 'Запуск и Память'
@@ -1879,18 +1879,18 @@ function Select-ComboByVal($Cb, [string]$Val) {
 }
 
 $script:rtx3060LowGpu = @{
-    upscaler_sharpening = '0.2'; reflex = 'off'; texture_detail = 'default'; motion_blur = 'off'; vrs_enabled = 'on'
+    upscaler_sharpening = '0.2'; reflex = 'off'; texture_detail = 'default'; motion_blur = 'off'; vrs_enabled = 'default'
     bvh_quality = 'low'; rt_directional_shadows = 'low'; rt_local_shadows = 'low'
     rt_lod_light_shadows = 'off'; rt_dynamic_shadows = 'off'
-    global_illumination_quality = 'low'; lighting_quality = 'low'; reflection_quality = 'low'; mirror_quality = 'low'; ssro_sample_count = '1'
-    directional_shadow_quality = 'low'; local_shadow_quality = 'low'; directional_screen_space_shadow_quality = '0'
-    shadow_soft_shadows = 'low'; shadow_grass_shadows = 'low'; shadow_long_shadows = 'off'; shadow_particle_shadows = 'off'
-    shadow_alpha_shadow_quality = 'low'; shadow_alpha_tinted_shadows = 'off'
-    volumetrics_quality = 'low'; volumetrics_lighting_quality = 'low'; particle_quality = 'low'
-    tessellation = 'low'; pom_quality = 'low'; subsurface_scatter_quality = 'low'; decal_quality = 'low'; deepsurface_quality = 'low'
-    fur_display_quality = 'low'; hair_simulation_quality = 'low'
-    tree_quality = 'low'; tree_tessellation_enabled = 'off'; grass_lod = '0.5'
-    water_quality = 'low'; water_tessellation_quality = 'low'; water_reflection_ssr = 'off'
+    global_illumination_quality = 'low'; lighting_quality = 'default'; reflection_quality = 'low'; mirror_quality = 'default'; ssro_sample_count = '1'
+    directional_shadow_quality = 'default'; local_shadow_quality = 'default'; directional_screen_space_shadow_quality = 'default'
+    shadow_soft_shadows = 'low'; shadow_grass_shadows = 'low'; shadow_long_shadows = 'default'; shadow_particle_shadows = 'default'
+    shadow_alpha_shadow_quality = 'default'; shadow_alpha_tinted_shadows = 'default'
+    volumetrics_quality = 'low'; volumetrics_lighting_quality = 'low'; particle_quality = 'default'
+    tessellation = 'default'; pom_quality = 'default'; subsurface_scatter_quality = 'default'; decal_quality = 'default'; deepsurface_quality = 'default'
+    fur_display_quality = 'default'; hair_simulation_quality = 'default'
+    tree_quality = 'default'; tree_tessellation_enabled = 'default'; grass_lod = '0.75'
+    water_quality = 'default'; water_tessellation_quality = 'default'; water_reflection_ssr = 'default'
     lod_scale = 'default'; small_cull_threshold = 'default'
 }
 
@@ -1907,7 +1907,7 @@ $script:rtx3060LowGpu = @{
     $chkDiag.IsChecked = $false
     foreach ($kv in $script:rtx3060LowGpu.GetEnumerator()) { Set-SettingValueUi $kv.Key $kv.Value }
     Set-SettingValueUi 'upscaler' 'dlss'
-    Set-SettingValueUi 'upscaler_mode' 'performance'
+    Set-SettingValueUi 'upscaler_mode' 'balanced'
     Set-SettingValueUi 'frame_generation' '2x'
     Set-SettingValueUi 'frame_generator' 'fsr'
     $lblStatus.Text = T 'status_p3060'
@@ -1926,7 +1926,7 @@ $script:rtx3060LowGpu = @{
     $chkDiag.IsChecked = $false
     foreach ($kv in $script:rtx3060LowGpu.GetEnumerator()) { Set-SettingValueUi $kv.Key $kv.Value }
     Set-SettingValueUi 'upscaler' 'dlss'
-    Set-SettingValueUi 'upscaler_mode' 'performance'
+    Set-SettingValueUi 'upscaler_mode' 'balanced'
     Set-SettingValueUi 'frame_generation' 'off'
     Set-SettingValueUi 'frame_generator' 'fsr'
     $lblStatus.Text = T 'status_p1080'

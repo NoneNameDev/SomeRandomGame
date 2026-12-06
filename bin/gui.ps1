@@ -44,9 +44,9 @@ $I18N = @{
         btn_folder       = 'Folder'
         btn_folder_tip   = 'Open larp folder'
         presets_lbl      = 'Presets:'
-        preset_3060      = '★ RTX 3060 · 60 FPS (DLSS E + FG 2x)'
+        preset_3060      = '★ RTX 3060 · 60 FPS (936p + VRS + FG 2x)'
         preset_1080      = 'RTX 3060 · 30 FPS Native (No FG)'
-        preset_fg        = '⚡ 1080p · 60 FPS (DLSS Perf + FG 2x)'
+        preset_fg        = '⚡ Max FPS · 720p (60 FPS Locked)'
         preset_qual      = '✦ Quality (Series X)'
         preset_reset     = '↺ Reset Graphics'
         tab_launch       = 'Launch & Memory'
@@ -184,9 +184,9 @@ $I18N = @{
         status_nolog     = 'Log file has not been created yet.'
         status_nobind    = 'bindings.ini not found.'
         status_libs_ref  = 'Library status refreshed.'
-        status_p3060     = 'Applied "RTX 3060 · 60 FPS (DLSS E + FG 2x)" — 936p, fast DLSS E, 30 base × 2 FG, RT/GI/Volumetrics Low.'
-        status_p1080     = 'Applied "RTX 3060 · 30 FPS Native (No FG)" — 936p, DLSS Balanced E, FG Off, Reflex Off.'
-        status_pfg       = 'Applied "1080p · 60 FPS (DLSS Perf + FG 2x)" — 1080p, DLSS Perf E, 30 base × 2 FG, RT/GI/Volumetrics Low.'
+        status_p3060     = 'Applied "RTX 3060 · 60 FPS" — 936p, DLSS Perf E, VRS On, 30 base × 2 FG, RT/Shadows/Tessellation Low.'
+        status_p1080     = 'Applied "RTX 3060 · 30 FPS Native" — 936p, DLSS Perf E, VRS On, FG Off, Reflex Off.'
+        status_pfg       = 'Applied "Max FPS · 720p" — 720p, DLSS Balanced E, VRS On, 30 base × 2 FG (lightest GPU & FG cost).'
         status_pqual     = 'Applied "Quality (Series X)" preset.'
         status_preset    = 'All graphics settings reset to default (click Save or PLAY).'
         err_no_exe       = "game_scarlett_master.exe not found in:`n{0}"
@@ -206,9 +206,9 @@ $I18N = @{
         btn_folder       = 'Папка'
         btn_folder_tip   = 'Открыть папку larp'
         presets_lbl      = 'Пресеты:'
-        preset_3060      = '★ RTX 3060 · 60 FPS (DLSS E + FG 2x)'
+        preset_3060      = '★ RTX 3060 · 60 FPS (936p + VRS + FG 2x)'
         preset_1080      = 'RTX 3060 · 30 FPS Натив (Без FG)'
-        preset_fg        = '⚡ 1080p · 60 FPS (DLSS Perf + FG 2x)'
+        preset_fg        = '⚡ Макс. FPS · 720p (Стаб. 60 FPS)'
         preset_qual      = '✦ Качество (Series X)'
         preset_reset     = '↺ Сброс графики'
         tab_launch       = 'Запуск и Память'
@@ -346,9 +346,9 @@ $I18N = @{
         status_nolog     = 'Лог ещё не создан.'
         status_nobind    = 'Файл bindings.ini не найден.'
         status_libs_ref  = 'Статус библиотек обновлён.'
-        status_p3060     = 'Применён «RTX 3060 · 60 FPS (DLSS E + FG 2x)» — 936p, быстрый DLSS E, 30 база × 2 FG, RT/GI/Объёмы Low.'
-        status_p1080     = 'Применён «RTX 3060 · 30 FPS Натив (Без FG)» — 936p, DLSS Balanced E, FG Выкл, Reflex Выкл.'
-        status_pfg       = 'Применён «1080p · 60 FPS (DLSS Perf + FG 2x)» — 1080p, DLSS Perf E, 30 база × 2 FG, RT/GI/Объёмы Low.'
+        status_p3060     = 'Применён «RTX 3060 · 60 FPS» — 936p, DLSS Perf E, VRS Вкл, 30 база × 2 FG, RT/Тени/Тесселяция Low.'
+        status_p1080     = 'Применён «RTX 3060 · 30 FPS Натив» — 936p, DLSS Perf E, VRS Вкл, FG Выкл, Reflex Выкл.'
+        status_pfg       = 'Применён «Макс. FPS · 720p» — 720p, DLSS Balanced E, VRS Вкл, 30 база × 2 FG (минимальная нагрузка GPU).'
         status_pqual     = 'Применён пресет «Качество (Series X)».'
         status_preset    = 'Все настройки графики сброшены на default (нажмите Сохранить или ИГРАТЬ).'
         err_no_exe       = "В указанной папке не найден game_scarlett_master.exe:`n{0}"
@@ -1878,6 +1878,22 @@ function Select-ComboByVal($Cb, [string]$Val) {
     if ($idx -ge 0) { $Cb.SelectedIndex = $idx } elseif ($Cb.Tag.Editable) { $Cb.Text = $Val }
 }
 
+$script:rtx3060LowGpu = @{
+    upscaler_sharpening = '0.2'; reflex = 'off'; texture_detail = 'default'; motion_blur = 'off'; vrs_enabled = 'on'
+    bvh_quality = 'low'; rt_directional_shadows = 'low'; rt_local_shadows = 'low'
+    rt_lod_light_shadows = 'off'; rt_dynamic_shadows = 'off'
+    global_illumination_quality = 'low'; lighting_quality = 'low'; reflection_quality = 'low'; mirror_quality = 'low'; ssro_sample_count = '1'
+    directional_shadow_quality = 'low'; local_shadow_quality = 'low'; directional_screen_space_shadow_quality = '0'
+    shadow_soft_shadows = 'low'; shadow_grass_shadows = 'low'; shadow_long_shadows = 'off'; shadow_particle_shadows = 'off'
+    shadow_alpha_shadow_quality = 'low'; shadow_alpha_tinted_shadows = 'off'
+    volumetrics_quality = 'low'; volumetrics_lighting_quality = 'low'; particle_quality = 'low'
+    tessellation = 'low'; pom_quality = 'low'; subsurface_scatter_quality = 'low'; decal_quality = 'low'; deepsurface_quality = 'low'
+    fur_display_quality = 'low'; hair_simulation_quality = 'low'
+    tree_quality = 'low'; tree_tessellation_enabled = 'off'; grass_lod = '0.5'
+    water_quality = 'low'; water_tessellation_quality = 'low'; water_reflection_ssr = 'off'
+    lod_scale = 'default'; small_cull_threshold = 'default'
+}
+
 (Find-El 'BtnPreset3060').Add_Click({
     Select-ComboByVal $cConsole 's'
     Select-ComboByVal $cRes '1664x936'
@@ -1889,17 +1905,11 @@ function Select-ComboByVal($Cb, [string]$Val) {
     Select-ComboByVal $cDlssPreset 'e'
     $chkDspOff.IsChecked = $true
     $chkDiag.IsChecked = $false
-    foreach ($kv in @{
-        upscaler = 'dlss'; upscaler_mode = 'balanced'; upscaler_sharpening = '0.2'
-        frame_generation = '2x'; frame_generator = 'fsr'; reflex = 'off'; texture_detail = 'default'; motion_blur = 'off'
-        bvh_quality = 'low'; rt_directional_shadows = 'low'; rt_local_shadows = 'low'
-        rt_lod_light_shadows = 'off'; rt_dynamic_shadows = 'off'
-        global_illumination_quality = 'low'; reflection_quality = 'low'; ssro_sample_count = '1'
-        volumetrics_quality = 'low'; volumetrics_lighting_quality = 'low'
-        shadow_soft_shadows = 'low'; shadow_grass_shadows = 'low'
-        lod_scale = 'default'; grass_lod = '0.75'; small_cull_threshold = 'default'
-        vrs_enabled = 'default'; water_reflection_ssr = 'default'
-    }.GetEnumerator()) { Set-SettingValueUi $kv.Key $kv.Value }
+    foreach ($kv in $script:rtx3060LowGpu.GetEnumerator()) { Set-SettingValueUi $kv.Key $kv.Value }
+    Set-SettingValueUi 'upscaler' 'dlss'
+    Set-SettingValueUi 'upscaler_mode' 'performance'
+    Set-SettingValueUi 'frame_generation' '2x'
+    Set-SettingValueUi 'frame_generator' 'fsr'
     $lblStatus.Text = T 'status_p3060'
 })
 
@@ -1914,23 +1924,17 @@ function Select-ComboByVal($Cb, [string]$Val) {
     Select-ComboByVal $cDlssPreset 'e'
     $chkDspOff.IsChecked = $true
     $chkDiag.IsChecked = $false
-    foreach ($kv in @{
-        upscaler = 'dlss'; upscaler_mode = 'balanced'; upscaler_sharpening = '0.2'
-        frame_generation = 'off'; frame_generator = 'fsr'; reflex = 'off'; texture_detail = 'default'; motion_blur = 'off'
-        bvh_quality = 'low'; rt_directional_shadows = 'low'; rt_local_shadows = 'low'
-        rt_lod_light_shadows = 'off'; rt_dynamic_shadows = 'off'
-        global_illumination_quality = 'low'; reflection_quality = 'low'; ssro_sample_count = '1'
-        volumetrics_quality = 'low'; volumetrics_lighting_quality = 'low'
-        shadow_soft_shadows = 'low'; shadow_grass_shadows = 'low'
-        lod_scale = 'default'; grass_lod = '0.75'; small_cull_threshold = 'default'
-        vrs_enabled = 'default'; water_reflection_ssr = 'default'
-    }.GetEnumerator()) { Set-SettingValueUi $kv.Key $kv.Value }
+    foreach ($kv in $script:rtx3060LowGpu.GetEnumerator()) { Set-SettingValueUi $kv.Key $kv.Value }
+    Set-SettingValueUi 'upscaler' 'dlss'
+    Set-SettingValueUi 'upscaler_mode' 'performance'
+    Set-SettingValueUi 'frame_generation' 'off'
+    Set-SettingValueUi 'frame_generator' 'fsr'
     $lblStatus.Text = T 'status_p1080'
 })
 
 (Find-El 'BtnPresetFg').Add_Click({
     Select-ComboByVal $cConsole 's'
-    Select-ComboByVal $cRes '1920x1080'
+    Select-ComboByVal $cRes '1280x720'
     Select-ComboByVal $cRate '30'
     Select-ComboByVal $cStreamBudget '6000'
     Select-ComboByVal $cCardBudget '10200'
@@ -1939,18 +1943,11 @@ function Select-ComboByVal($Cb, [string]$Val) {
     Select-ComboByVal $cDlssPreset 'e'
     $chkDspOff.IsChecked = $true
     $chkDiag.IsChecked = $false
-    foreach ($kv in @{
-        upscaler = 'dlss'; upscaler_mode = 'performance'; upscaler_sharpening = '0.2'
-        frame_generation = '2x'; frame_generator = 'fsr'; reflex = 'off'
-        texture_detail = 'default'; motion_blur = 'off'
-        bvh_quality = 'low'; rt_directional_shadows = 'low'; rt_local_shadows = 'low'
-        rt_lod_light_shadows = 'off'; rt_dynamic_shadows = 'off'
-        global_illumination_quality = 'low'; reflection_quality = 'low'; ssro_sample_count = '1'
-        volumetrics_quality = 'low'; volumetrics_lighting_quality = 'low'
-        shadow_soft_shadows = 'low'; shadow_grass_shadows = 'low'
-        lod_scale = 'default'; grass_lod = '0.75'; small_cull_threshold = 'default'
-        vrs_enabled = 'default'; water_reflection_ssr = 'default'
-    }.GetEnumerator()) { Set-SettingValueUi $kv.Key $kv.Value }
+    foreach ($kv in $script:rtx3060LowGpu.GetEnumerator()) { Set-SettingValueUi $kv.Key $kv.Value }
+    Set-SettingValueUi 'upscaler' 'dlss'
+    Set-SettingValueUi 'upscaler_mode' 'balanced'
+    Set-SettingValueUi 'frame_generation' '2x'
+    Set-SettingValueUi 'frame_generator' 'fsr'
     $lblStatus.Text = T 'status_pfg'
 })
 

@@ -33,6 +33,8 @@ In accordance with **Section 5 of the GNU General Public License v3.0**:
 - Built-in upscaler library status check and wrapper for `configure.cmd`.
 
 #### 2. Runtime & D3D12 Layer Optimizations (`src/`)
+- **Single-Pass 4K/HiDPI Swap-Chain Composite (`planes.rs`, `dlssfg.rs`, `host.rs`):** Fuses scaled frame stretch + premultiplied UI plane overlay into one fullscreen shader draw (`record_composite`), cutting 4K swap-chain composite draw calls and backbuffer read-modify-write bandwidth in half.
+- **Submission Hot-Path Reduction (`host.rs`):** Replaces SipHash `HashMap` with `FastMap` in `submit()` and `card_before()`, and eliminates per-list/per-entry temporary `Vec` allocations across `PLANNED`, `backs`, and `writes`.
 - **Deferred No-Bake Pipeline Pre-Creation (`pipeline/make.rs`):** Defers pre-creating previously drawn graphics pipelines until after the title builds its render phases (`drawn::late()`) and excludes decoration/bake pipelines by default (`LARP_KEEP_DRAWN=no-bake`), fixing black billboards, missing textures, and corrupted alpha/decal artifacts, plus extends watchdog heartbeat during world loading.
 - **Deferred Staged View Release (`descriptor/stage.rs`):** Retires staged descriptor slots and host resources only after the GPU fence clears all in-flight work, preventing GPU use-after-free / missing textures while gating per-slot null SRV writes behind the `diagnostics` feature in release builds.
 - **Global Barrier Deduplication (`barriers.rs`):** Deduplicates exact duplicate global barriers inside `Barrier()` calls without changing synchronization or access flags.

@@ -6843,19 +6843,22 @@ impl Host {
         use std::sync::Arc;
         // The ranges this submission's shaders may write, per copy.
         let mut declared: Vec<(Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)> = Vec::new();
+        let mut declared_idx: FastMap<usize, usize> = FastMap::default();
         for list in runs {
             for step in &list.deferred().copies {
                 if let Step::GpuWrite(shadow, address, len) = step
                     && shadow.carded()
                 {
                     let range = (*address, *address + *len);
-                    match declared.iter_mut().find(|(s, _)| Arc::ptr_eq(s, shadow)) {
-                        Some((_, ranges)) => {
-                            if !ranges.contains(&range) {
-                                ranges.push(range);
-                            }
+                    let key = Arc::as_ptr(shadow) as usize;
+                    if let Some(&idx) = declared_idx.get(&key) {
+                        let ranges = &mut declared[idx].1;
+                        if !ranges.contains(&range) {
+                            ranges.push(range);
                         }
-                        None => declared.push((shadow.clone(), vec![range])),
+                    } else {
+                        declared_idx.insert(key, declared.len());
+                        declared.push((shadow.clone(), vec![range]));
                     }
                 }
             }
@@ -6865,13 +6868,15 @@ impl Host {
                     continue;
                 }
                 let range = (*address, *address + *len);
-                match declared.iter_mut().find(|(s, _)| Arc::ptr_eq(s, shadow)) {
-                    Some((_, ranges)) => {
-                        if !ranges.contains(&range) {
-                            ranges.push(range);
-                        }
+                let key = Arc::as_ptr(shadow) as usize;
+                if let Some(&idx) = declared_idx.get(&key) {
+                    let ranges = &mut declared[idx].1;
+                    if !ranges.contains(&range) {
+                        ranges.push(range);
                     }
-                    None => declared.push((shadow.clone(), vec![range])),
+                } else {
+                    declared_idx.insert(key, declared.len());
+                    declared.push((shadow.clone(), vec![range]));
                 }
             }
         }
@@ -8619,7 +8624,7 @@ impl Host {
         // (`crate::watch::ask_once`): per copy, the span of its refreshed
         // ranges.
         {
-            let mut spans: std::collections::HashMap<usize, (usize, usize)> = std::collections::HashMap::new();
+            let mut spans: FastMap<usize, (usize, usize)> = FastMap::default();
             for list in runs {
                 for step in &list.deferred().copies {
                     if let Step::Refresh(shadow, address, len, _) = step
@@ -8636,19 +8641,26 @@ impl Host {
             // [`refresh_late`]): whether the title wrote them under the
             // flights' writes is told by this asking.
             PLANNED.with(|p| {
-                for planned in p.borrow().values() {
-                    let pieces: Vec<(&std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = match planned {
-                        Planned::Copy(source, _, src, len, _) => vec![(source, *src, *src + *len)],
-                        Planned::Refresh(pieces) => pieces.iter().map(|(w, a, b)| (w, *a, *b)).collect(),
-                        Planned::Fill(shadow, _, _, _, _, from, to) => vec![(shadow, *from, *to)],
-                        Planned::Wait(..) => Vec::new(),
-                    };
-                    for (shadow, a, b) in pieces {
-                        if shadow.unwatched() {
-                            continue;
-                        }
+                let map = p.borrow();
+                if map.is_empty() {
+                    return;
+                }
+                let mut add_span = |shadow: &std::sync::Arc<crate::shadow::Shadow>, a: usize, b: usize| {
+                    if !shadow.unwatched() {
                         let span = spans.entry(std::sync::Arc::as_ptr(shadow) as usize).or_insert((a, b));
                         *span = (span.0.min(a), span.1.max(b));
+                    }
+                };
+                for planned in map.values() {
+                    match planned {
+                        Planned::Copy(source, _, src, len, _) => add_span(source, *src, *src + *len),
+                        Planned::Refresh(pieces) => {
+                            for (w, a, b) in pieces {
+                                add_span(w, *a, *b);
+                            }
+                        }
+                        Planned::Fill(shadow, _, _, _, _, from, to) => add_span(shadow, *from, *to),
+                        Planned::Wait(..) => {}
                     }
                 }
             });
@@ -8687,16 +8699,24 @@ impl Host {
         // the group its list is in.
         let mut ends: Vec<usize> = Vec::new();
         let mut groups_of: Vec<usize> = Vec::with_capacity(runs.len());
+        let mut waits: Vec<(usize, usize)> = Vec::new();
         for (i, list) in runs.iter().enumerate() {
             crate::submitzones::to(crate::submitzones::Place::Steps);
             // Fills of this list to be done on the CPU once the flights
             // that write their bytes have landed ([`fill_late`]): waited
             // for here, with no list's steps under way.
-            let waits: Vec<(usize, usize)> = PLANNED.with(|p| {
-                p.borrow().values().filter_map(|v| match v {
-                    &Planned::Wait(l, a, b) if l == i => Some((a, b)),
-                    _ => None,
-                }).collect()
+            waits.clear();
+            PLANNED.with(|p| {
+                let map = p.borrow();
+                if !map.is_empty() {
+                    for v in map.values() {
+                        if let &Planned::Wait(l, a, b) = v
+                            && l == i
+                        {
+                            waits.push((a, b));
+                        }
+                    }
+                }
             });
             if !waits.is_empty() {
                 let met = |line: &Line| waits.iter().any(|&(a, b)| touches(&line.written, a, b));
@@ -8879,29 +8899,23 @@ impl Host {
             };
             let back = declared_writes(runs);
             let closed = closed_ranges(runs);
-            let backs: Vec<(usize, usize)> = runs
-                .iter()
-                .flat_map(|l| {
-                    l.deferred()
-                        .backs
-                        .iter()
-                        .filter(|&&(_, _, [row, rows, _])| row > 0 && rows > 0)
-                        .map(|&(_, at, [row, rows, pitch])| {
-                            let span = rows.saturating_sub(1).saturating_mul(pitch).saturating_add(row);
-                            (at, at.saturating_add(span))
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .collect();
+            let mut backs: Vec<(usize, usize)> = Vec::new();
+            for l in runs {
+                for &(_, at, [row, rows, pitch]) in &l.deferred().backs {
+                    if row > 0 && rows > 0 {
+                        let span = rows.saturating_sub(1).saturating_mul(pitch).saturating_add(row);
+                        backs.push((at, at.saturating_add(span)));
+                    }
+                }
+            }
             // Each write counts from the signal behind its list's group.
-            let writes = runs
-                .iter()
-                .zip(&groups_of)
-                .flat_map(|(l, &group)| {
-                    let mark = marks.get(group).copied().unwrap_or(fence);
-                    l.deferred().writes.iter().map(|&(at, what, bytes)| (at, what, bytes, mark)).collect::<Vec<_>>()
-                })
-                .collect();
+            let mut writes = Vec::new();
+            for (l, &group) in runs.iter().zip(&groups_of) {
+                let mark = marks.get(group).copied().unwrap_or(fence);
+                for &(at, what, bytes) in &l.deferred().writes {
+                    writes.push((at, what, bytes, mark));
+                }
+            }
             SUBMISSION_US[0].fetch_add((prepared - started).saturating_sub(settled).as_micros() as u64, Ordering::Relaxed);
             submitting(0, 0);
             #[cfg(feature = "diagnostics")]
@@ -12460,11 +12474,25 @@ impl Host {
             }
             if drawn {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
-                if !whole {
-                    crate::planes::record(self, list, &back, [width, height], format, texture, format, false);
-                }
-                for plane in &over {
-                    crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true);
+                if !whole && over.len() == 1 {
+                    crate::planes::record_composite(
+                        self,
+                        list,
+                        &back,
+                        [width, height],
+                        format,
+                        texture,
+                        format,
+                        &over[0].0.texture,
+                        over[0].1,
+                    );
+                } else {
+                    if !whole {
+                        crate::planes::record(self, list, &back, [width, height], format, texture, format, false);
+                    }
+                    for plane in &over {
+                        crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true);
+                    }
                 }
             }
             let capture = crate::capture::wanted(frame)

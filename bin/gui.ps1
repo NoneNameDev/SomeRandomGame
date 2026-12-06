@@ -1943,6 +1943,7 @@ function Detect-GpuInfo {
 }
 
 (Find-El 'BtnPresetAuto').Add_Click({
+    try {
     $gpu = Detect-GpuInfo
     # Reset all graphics settings to safe universal defaults first so no risky [untested] flags linger.
     foreach ($it in $settingsItems) { Set-SettingValueUi $it.Key 'default' }
@@ -1980,7 +1981,7 @@ function Detect-GpuInfo {
     Select-ComboByVal $cRes $res
 
     # Pick upscaler & frame generator for GPU vendor/generation
-    $hasStreamline = Test-Path (Join-Path $binDir 'streamline\sl.interposer.dll')
+    $hasStreamline = Test-Path (Join-Path $bin 'streamline\sl.interposer.dll')
     if ($gpu.Vendor -eq 'nvidia') {
         $up = 'dlss'
         $preset = if ($gpu.NvGen -ge 4) { 'k' } else { 'e' }
@@ -1998,6 +1999,9 @@ function Detect-GpuInfo {
 
     $profLabel = if ($console -eq 'x') { 'Series X' } else { 'Series S' }
     $lblStatus.Text = [string]::Format((T 'status_pauto'), $gpu.Name, $gpu.VramGb, "$profLabel $res", $up.ToUpperInvariant(), "FG 2x ($($fgGen.ToUpperInvariant()))")
+    } catch {
+        [System.Windows.MessageBox]::Show("Auto-Detect error: $($_.Exception.Message)", 'larp', 'OK', 'Warning') | Out-Null
+    }
 })
 
 (Find-El 'BtnPreset3060').Add_Click({

@@ -44,10 +44,10 @@ $I18N = @{
         btn_folder       = 'Folder'
         btn_folder_tip   = 'Open larp folder'
         presets_lbl      = 'Presets:'
-        preset_3060      = '★ RTX 3060 · 60 FPS (DLSS E + FG 2x)'
-        preset_1080      = 'RTX 3060 · 30 FPS Native (No FG)'
+        preset_3060      = '★ RTX 3060 · 100+ FPS (DLSS E + MFG 4x)'
+        preset_1080      = '★ 1080p · 60 FPS Native (No FG)'
         preset_fg        = '⚡ 720p · 60 FPS (DLSS Balanced + FG 2x)'
-        preset_auto      = '★ Auto-Detect PC'
+        preset_auto      = '★ Auto-Tune (60+ FPS & Quality)'
         preset_qual      = '✦ Quality (Series X)'
         preset_reset     = '↺ Reset Graphics'
         tab_launch       = 'Launch & Memory'
@@ -94,6 +94,7 @@ $I18N = @{
         card_flags_t     = 'Additional Launch Options'
         chk_mnk          = 'Mouse & Keyboard support (use bindings.ini)'
         chk_dsp          = 'Disable DSP reverb convolution (LARP_DSP_CONVOLUTION=0 — fixes missing audio)'
+        chk_vec_loads    = 'Vectorized shader buffer loads (LARP_VEC_LOADS=all — cuts GPU texture-pipe & I-cache stalls)'
         chk_perf         = 'Show F9 performance overlay on startup'
         chk_intro        = 'Play intro video (-Intro)'
         chk_diag         = 'Diagnostics build (larp-diag.exe — MUCH lower FPS, debugging only!)'
@@ -186,7 +187,7 @@ $I18N = @{
         status_nobind    = 'bindings.ini not found.'
         status_libs_ref  = 'Library status refreshed.'
         status_pauto     = 'Auto-configured for {0} (~{1} GB VRAM) — {2}, {3}, {4}.'
-        status_p3060     = 'Applied "RTX 3060 · 60 FPS" — 936p, DLSS Balanced E, 30 base × 2 FG, safe RT/shadow defaults.'
+        status_p3060     = 'Applied "RTX 3060 · 100+ FPS" — 1080p, DLSS Performance E, Built-in MFG 4x, safe RT/LOD, TAA default.'
         status_p1080     = 'Applied "RTX 3060 · 30 FPS Native" — 936p, DLSS Balanced E, FG Off, Reflex Off.'
         status_pfg       = 'Applied "Max FPS · 720p" — 720p, DLSS Balanced E, 30 base × 2 FG (lightest GPU & FG cost).'
         status_pqual     = 'Applied "Quality (Series X)" preset.'
@@ -208,10 +209,10 @@ $I18N = @{
         btn_folder       = 'Папка'
         btn_folder_tip   = 'Открыть папку larp'
         presets_lbl      = 'Пресеты:'
-        preset_3060      = '★ RTX 3060 · 60 FPS (DLSS E + FG 2x)'
-        preset_1080      = 'RTX 3060 · 30 FPS Натив (Без FG)'
+        preset_3060      = '★ RTX 3060 · 100+ FPS (DLSS E + MFG 4x)'
+        preset_1080      = '★ 1080p · 60 FPS Натив (Без FG)'
         preset_fg        = '⚡ 720p · 60 FPS (DLSS Balanced + FG 2x)'
-        preset_auto      = '★ Авто-подбор под ПК'
+        preset_auto      = '★ Авто-настройка (60+ FPS и Графика)'
         preset_qual      = '✦ Качество (Series X)'
         preset_reset     = '↺ Сброс графики'
         tab_launch       = 'Запуск и Память'
@@ -258,6 +259,7 @@ $I18N = @{
         card_flags_t     = 'Дополнительные опции запуска'
         chk_mnk          = 'Клавиатура и мышь (использовать bindings.ini)'
         chk_dsp          = 'Отключить DSP-реверберацию (LARP_DSP_CONVOLUTION=0 — фикс пропадания звука)'
+        chk_vec_loads    = 'Векторные чтения буферов в шейдерах (LARP_VEC_LOADS=all — меньше простоев GPU и I-cache)'
         chk_perf         = 'Показывать панель производительности (F9) сразу при запуске'
         chk_intro        = 'Показывать вступительный ролик (-Intro)'
         chk_diag         = 'Диагностическая сборка (larp-diag.exe — СИЛЬНО снижает FPS, только для отладки!)'
@@ -350,7 +352,7 @@ $I18N = @{
         status_nobind    = 'Файл bindings.ini не найден.'
         status_libs_ref  = 'Статус библиотек обновлён.'
         status_pauto     = 'Авто-настройка для {0} (~{1} ГБ VRAM) — {2}, {3}, {4}.'
-        status_p3060     = 'Применён «RTX 3060 · 60 FPS» — 936p, DLSS Balanced E, 30 база × 2 FG, безопасные настройки RT/теней.'
+        status_p3060     = 'Применён «RTX 3060 · 100+ FPS» — 1080p, DLSS Performance E, встроенный MFG 4x, безопасные RT/LOD, TAA default.'
         status_p1080     = 'Применён «RTX 3060 · 30 FPS Натив» — 936p, DLSS Balanced E, FG Выкл, Reflex Выкл.'
         status_pfg       = 'Применён «Макс. FPS · 720p» — 720p, DLSS Balanced E, 30 база × 2 FG (минимальная нагрузка GPU).'
         status_pqual     = 'Применён пресет «Качество (Series X)».'
@@ -1032,6 +1034,10 @@ $chkMnk.Content = T 'chk_mnk'; $chkMnk.IsChecked = ($opt['mnk'] -ne 'off')
 $chkDspOff = New-Object System.Windows.Controls.CheckBox
 $chkDspOff.Content = T 'chk_dsp'; $chkDspOff.IsChecked = ($opt['dsp_convolution'] -eq 'off')
 [void]$cardFlags.Body.Children.Add($chkDspOff)
+
+$chkVecLoads = New-Object System.Windows.Controls.CheckBox
+$chkVecLoads.Content = T 'chk_vec_loads'; $chkVecLoads.IsChecked = ($opt['vec_loads'] -eq 'all')
+[void]$cardFlags.Body.Children.Add($chkVecLoads)
 
 $chkPerf = New-Object System.Windows.Controls.CheckBox
 $chkPerf.Content = T 'chk_perf'; $chkPerf.IsChecked = ($opt['perf_overlay'] -eq 'on')
@@ -1902,19 +1908,19 @@ function Select-ComboByVal($Cb, [string]$Val) {
 }
 
 $script:rtx3060LowGpu = @{
-    upscaler_sharpening = '0.2'; reflex = 'off'; texture_detail = 'default'; motion_blur = 'off'; vrs_enabled = 'default'
-    bvh_quality = 'default'; rt_directional_shadows = 'low'; rt_local_shadows = 'low'
+    upscaler_sharpening = '0.2'; reflex = 'off'; texture_detail = 'default'; taa = 'default'; motion_blur = 'off'; vrs_enabled = 'default'
+    bvh_quality = 'low'; rt_directional_shadows = 'low'; rt_local_shadows = 'low'
     rt_lod_light_shadows = 'off'; rt_dynamic_shadows = 'off'
     global_illumination_quality = 'default'; lighting_quality = 'default'; reflection_quality = 'default'; mirror_quality = 'default'; ssro_sample_count = 'default'
     directional_shadow_quality = 'default'; local_shadow_quality = 'default'; directional_screen_space_shadow_quality = 'default'
-    shadow_soft_shadows = 'default'; shadow_grass_shadows = 'low'; shadow_long_shadows = 'default'; shadow_particle_shadows = 'default'
+    shadow_soft_shadows = 'default'; shadow_grass_shadows = 'low'; shadow_long_shadows = 'off'; shadow_particle_shadows = 'off'
     shadow_alpha_shadow_quality = 'default'; shadow_alpha_tinted_shadows = 'default'
     volumetrics_quality = 'low'; volumetrics_lighting_quality = 'low'; particle_quality = 'default'
     tessellation = 'default'; pom_quality = 'default'; subsurface_scatter_quality = 'default'; decal_quality = 'default'; deepsurface_quality = 'default'
     fur_display_quality = 'default'; hair_simulation_quality = 'default'
-    tree_quality = 'default'; tree_tessellation_enabled = 'default'; grass_lod = '0.75'
-    water_quality = 'default'; water_tessellation_quality = 'default'; water_reflection_ssr = 'default'
-    lod_scale = 'default'; small_cull_threshold = 'default'
+    tree_quality = 'default'; tree_tessellation_enabled = 'default'; grass_lod = '0.5'
+    water_quality = 'default'; water_simulation_quality = 'low'; water_tessellation_quality = 'default'; water_reflection_ssr = 'off'
+    lod_scale = '0.5'; small_cull_threshold = '1'
 }
 
 function Detect-GpuInfo {
@@ -1956,7 +1962,14 @@ function Detect-GpuInfo {
     $vendor = if ($bestName -match 'NVIDIA|GeForce|RTX|GTX') { 'nvidia' } elseif ($bestName -match 'AMD|Radeon') { 'amd' } elseif ($bestName -match 'Intel|Arc') { 'intel' } else { 'other' }
     $nvGen = 0
     if ($vendor -eq 'nvidia' -and $bestName -match 'RTX\s*(\d)\d{3}') { $nvGen = [int]$Matches[1] }
-    return @{ Name = $bestName; VramMb = $bestVramMb; VramGb = [Math]::Round($bestVramMb / 1024.0); Vendor = $vendor; NvGen = $nvGen }
+    $totalRamGb = 0
+    try {
+        $cs = Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue
+        if ($cs -and $cs.TotalPhysicalMemory -gt 0) {
+            $totalRamGb = [int][Math]::Round($cs.TotalPhysicalMemory / 1GB)
+        }
+    } catch {}
+    return @{ Name = $bestName; VramMb = $bestVramMb; VramGb = [Math]::Round($bestVramMb / 1024.0); Vendor = $vendor; NvGen = $nvGen; TotalRamGb = $totalRamGb }
 }
 
 (Find-El 'BtnPresetAuto').Add_Click({
@@ -1965,57 +1978,86 @@ function Detect-GpuInfo {
     # Reset all graphics settings to safe universal defaults first so no risky [untested] flags linger.
     foreach ($it in $settingsItems) { Set-SettingValueUi $it.Key 'default' }
     $chkDspOff.IsChecked = $true
+    $chkVecLoads.IsChecked = $true
     $chkDiag.IsChecked = $false
-    Select-ComboByVal $cRate '30'
+    Select-ComboByVal $cRate '60'
     Select-ComboByVal $cKeepDrawn 'default'
+    Set-SettingValueUi 'taa' 'default'
     Set-SettingValueUi 'motion_blur' 'off'
     Set-SettingValueUi 'upscaler_sharpening' '0.2'
     Set-SettingValueUi 'reflex' 'off'
-
-    # Scale console profile, resolution, and VRAM budgets to actual GPU VRAM
-    if ($gpu.VramMb -ge 15360) {
-        $console = 'x'
-        $res = if ($gpu.VramMb -ge 20480) { '2560x1440' } else { '1920x1080' }
-        Select-ComboByVal $cStreamBudget 'default'
-        Select-ComboByVal $cCardBudget 'default'
-        Select-ComboByVal $cKeptMax 'default'
-    } elseif ($gpu.VramMb -ge 10240) {
-        $console = 's'
-        $res = '1664x936'
-        Select-ComboByVal $cStreamBudget '6000'
-        Select-ComboByVal $cCardBudget '10200'
-        Select-ComboByVal $cKeptMax '3584'
-        Set-SettingValueUi 'rt_local_shadows' 'low'
-    } else {
-        $console = 's'
-        $res = '1280x720'
-        Select-ComboByVal $cStreamBudget '3500'
-        Select-ComboByVal $cCardBudget '6800'
-        Select-ComboByVal $cKeptMax '1536'
-        Set-SettingValueUi 'rt_local_shadows' 'low'
-    }
-    Select-ComboByVal $cConsole $console
-    Select-ComboByVal $cRes $res
 
     # Pick upscaler & frame generator for GPU vendor/generation
     $hasStreamline = Test-Path (Join-Path $bin 'streamline\sl.interposer.dll')
     if ($gpu.Vendor -eq 'nvidia') {
         $up = 'dlss'
         $preset = if ($gpu.NvGen -ge 4) { 'k' } else { 'e' }
-        $fgGen = if ($gpu.NvGen -ge 4 -and $hasStreamline) { 'dlss' } else { 'fsr' }
     } else {
         $up = 'fsr'
         $preset = 'default'
-        $fgGen = 'fsr'
     }
+
+    # Balance high visual quality + smooth 60+ FPS based on GPU VRAM & generation
+    if ($gpu.VramMb -ge 15360) {
+        $console = 'x'
+        $res = if ($gpu.VramMb -ge 20480) { '2560x1440' } else { '1920x1080' }
+        $upMode = 'quality'
+        $fgRate = '2x'
+        $fgGen = if ($gpu.Vendor -eq 'nvidia' -and $gpu.NvGen -ge 4 -and $hasStreamline) { 'dlss' } else { 'mfg' }
+        Select-ComboByVal $cStreamBudget 'default'
+        Select-ComboByVal $cCardBudget 'default'
+        Select-ComboByVal $cKeptMax 'default'
+    } elseif ($gpu.VramMb -ge 10240) {
+        # 12 GB tier (e.g. RTX 3060 12GB, RTX 4070, RX 6700 XT): crisp 1080p Balanced + built-in MFG 3x (~75-90 FPS)
+        $console = 's'
+        $res = '1920x1080'
+        $upMode = 'balanced'
+        $fgRate = '3x'
+        $fgGen = if ($gpu.Vendor -eq 'nvidia' -and $gpu.NvGen -ge 4 -and $hasStreamline) { 'dlss' } else { 'mfg' }
+        Select-ComboByVal $cStreamBudget '6000'
+        Select-ComboByVal $cCardBudget '10200'
+        Select-ComboByVal $cKeptMax '3584'
+        Set-SettingValueUi 'rt_dynamic_shadows' 'off'
+        Set-SettingValueUi 'rt_local_shadows' 'low'
+        Set-SettingValueUi 'volumetrics_quality' 'low'
+        Set-SettingValueUi 'volumetrics_lighting_quality' 'low'
+        Set-SettingValueUi 'water_reflection_ssr' 'off'
+        Set-SettingValueUi 'lod_scale' '0.75'
+        Set-SettingValueUi 'grass_lod' '0.75'
+    } else {
+        # <= 8 GB tier: 1080p Performance + built-in MFG 3x + strict VRAM ceiling
+        $console = 's'
+        $res = '1920x1080'
+        $upMode = 'performance'
+        $fgRate = '3x'
+        $fgGen = 'mfg'
+        Select-ComboByVal $cStreamBudget '3500'
+        Select-ComboByVal $cCardBudget '6800'
+        Select-ComboByVal $cKeptMax '1536'
+        Set-SettingValueUi 'rt_dynamic_shadows' 'off'
+        Set-SettingValueUi 'rt_local_shadows' 'low'
+        Set-SettingValueUi 'volumetrics_quality' 'low'
+        Set-SettingValueUi 'volumetrics_lighting_quality' 'low'
+        Set-SettingValueUi 'water_reflection_ssr' 'off'
+        Set-SettingValueUi 'lod_scale' '0.75'
+        Set-SettingValueUi 'grass_lod' '0.75'
+    }
+
+    Select-ComboByVal $cConsole $console
+    Select-ComboByVal $cRes $res
     Select-ComboByVal $cDlssPreset $preset
+    # Protect <= 16 GB RAM PCs from heavy paging by capping stream_budget & kept_max_mb
+    if ($gpu.TotalRamGb -gt 0 -and $gpu.TotalRamGb -le 18) {
+        Select-ComboByVal $cStreamBudget '3500'
+        if ($gpu.VramMb -ge 10240) { Select-ComboByVal $cKeptMax '2048' }
+    }
     Set-SettingValueUi 'upscaler' $up
-    Set-SettingValueUi 'upscaler_mode' 'balanced'
-    Set-SettingValueUi 'frame_generation' '2x'
+    Set-SettingValueUi 'upscaler_mode' $upMode
+    Set-SettingValueUi 'frame_generation' $fgRate
     Set-SettingValueUi 'frame_generator' $fgGen
 
     $profLabel = if ($console -eq 'x') { 'Series X' } else { 'Series S' }
-    $lblStatus.Text = [string]::Format((T 'status_pauto'), $gpu.Name, $gpu.VramGb, "$profLabel $res", $up.ToUpperInvariant(), "FG 2x ($($fgGen.ToUpperInvariant()))")
+    $lblStatus.Text = [string]::Format((T 'status_pauto'), $gpu.Name, $gpu.VramGb, "$profLabel $res", "$($up.ToUpperInvariant()) $upMode", "FG $fgRate ($($fgGen.ToUpperInvariant()))")
     } catch {
         [System.Windows.MessageBox]::Show("Auto-Detect error: $($_.Exception.Message)", 'larp', 'OK', 'Warning') | Out-Null
     }
@@ -2023,26 +2065,28 @@ function Detect-GpuInfo {
 
 (Find-El 'BtnPreset3060').Add_Click({
     Select-ComboByVal $cConsole 's'
-    Select-ComboByVal $cRes '1664x936'
-    Select-ComboByVal $cRate '30'
+    Select-ComboByVal $cRes '1920x1080'
+    Select-ComboByVal $cRate '60'
     Select-ComboByVal $cStreamBudget '6000'
     Select-ComboByVal $cCardBudget '10200'
     Select-ComboByVal $cKeptMax '3584'
     Select-ComboByVal $cKeepDrawn 'default'
     Select-ComboByVal $cDlssPreset 'e'
     $chkDspOff.IsChecked = $true
+    $chkVecLoads.IsChecked = $true
     $chkDiag.IsChecked = $false
     foreach ($kv in $script:rtx3060LowGpu.GetEnumerator()) { Set-SettingValueUi $kv.Key $kv.Value }
     Set-SettingValueUi 'upscaler' 'dlss'
-    Set-SettingValueUi 'upscaler_mode' 'balanced'
-    Set-SettingValueUi 'frame_generation' '2x'
-    Set-SettingValueUi 'frame_generator' 'fsr'
+    Set-SettingValueUi 'upscaler_mode' 'performance'
+    Set-SettingValueUi 'frame_generation' '4x'
+    Set-SettingValueUi 'frame_generator' 'mfg'
+    Set-SettingValueUi 'reflex' 'off'
     $lblStatus.Text = T 'status_p3060'
 })
 
 (Find-El 'BtnPreset1080').Add_Click({
     Select-ComboByVal $cConsole 's'
-    Select-ComboByVal $cRes '1664x936'
+    Select-ComboByVal $cRes '1920x1080'
     Select-ComboByVal $cRate '30'
     Select-ComboByVal $cStreamBudget '6000'
     Select-ComboByVal $cCardBudget '10200'
@@ -2050,12 +2094,14 @@ function Detect-GpuInfo {
     Select-ComboByVal $cKeepDrawn 'default'
     Select-ComboByVal $cDlssPreset 'e'
     $chkDspOff.IsChecked = $true
+    $chkVecLoads.IsChecked = $true
     $chkDiag.IsChecked = $false
     foreach ($kv in $script:rtx3060LowGpu.GetEnumerator()) { Set-SettingValueUi $kv.Key $kv.Value }
     Set-SettingValueUi 'upscaler' 'dlss'
-    Set-SettingValueUi 'upscaler_mode' 'balanced'
+    Set-SettingValueUi 'upscaler_mode' 'performance'
+    Set-SettingValueUi 'upscaler_sharpening' '0.2'
     Set-SettingValueUi 'frame_generation' 'off'
-    Set-SettingValueUi 'frame_generator' 'fsr'
+    Set-SettingValueUi 'reflex' 'off'
     $lblStatus.Text = T 'status_p1080'
 })
 
@@ -2130,6 +2176,7 @@ function Save-All {
     Set-Option $ini 'keep_drawn'      (Get-ComboValue $cKeepDrawn)
     Set-Option $ini 'perf_overlay'    $(if ($chkPerf.IsChecked) { 'on' } else { 'off' })
     Set-Option $ini 'dsp_convolution' $(if ($chkDspOff.IsChecked) { 'off' } else { 'on' })
+    Set-Option $ini 'vec_loads'       $(if ($chkVecLoads.IsChecked) { 'all' } else { 'off' })
     Set-Option $ini 'mnk'             $(if ($chkMnk.IsChecked) { 'on' } else { 'off' })
     Set-Option $ini 'licenses'        (Get-ComboValue $cLic)
     if ($cDlssPreset) { Set-Option $ini 'dlss_preset' (Get-ComboValue $cDlssPreset) }

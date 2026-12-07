@@ -15,6 +15,7 @@ $OptionDefaults = [ordered]@{
     keep_drawn    = 'default'
     dlss_preset     = 'default'
     dsp_convolution = 'off'
+    vec_loads       = 'off'
     mnk             = 'on'
     licenses        = 'all'
 }
@@ -86,6 +87,9 @@ function Read-Options([string]$Ini) {
     }
     if ($opt['dsp_convolution'] -notin 'off', 'on') {
         throw "${Ini}: dsp_convolution is off or on, not $($opt['dsp_convolution'])"
+    }
+    if ($opt['vec_loads'] -notin 'off', 'all') {
+        throw "${Ini}: vec_loads is off or all, not $($opt['vec_loads'])"
     }
     if ($opt['mnk'] -notin 'on', 'off') {
         throw "${Ini}: mnk is on or off, not $($opt['mnk'])"

@@ -43,7 +43,7 @@
 use std::collections::HashMap;
 
 use super::{
-    Attr, Bin, Cast, Const, Func, MdDef, Module, Op, Term, Ty, TypeDef, V, for_each_operand, pred,
+    Attr, Bin, Cast, Const, Func, Inst, MdDef, Module, Op, Term, Ty, TypeDef, V, for_each_operand, pred,
     successors,
 };
 use crate::emit::shader::{ROOT_CBV_SPACE, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES};
@@ -66,10 +66,16 @@ pub const FIXED: u32 = 64;
 /// half has a lane where every lane is in EXEC (`lower.rs`,
 /// `v_readfirstlane_b32`).
 pub const FIRST: u32 = 32;
+/// Reads of the host's own tables made alike in blocks none of which is
+/// above the others, made once in the nearest block above them all.
+pub const HOIST: u32 = 128;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED;
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | HOIST;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST;
+/// The passes when `LARP_SHADER_OPT` is unset: every exact pass including [`HOIST`]
+/// (`LARP_SHADER_OPT=127` disables [`HOIST`] for A/B testing).
+pub const DEFAULT: u32 = ALL;
 
 /// What the instructions a module writes use, of the features a shader
 /// declares by flag (the validator's "flags must match usage").
@@ -229,19 +235,27 @@ pub(super) fn effect(f: &Func) -> Effect {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
-        if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
-            // Values merged in one round can make two joins the same in
-            // the next (a loop's registers that only go round), and a
-            // branch that goes one way leaves blocks with one way in.
-            for _ in 0..4 {
-                let mut changed = self.merge(passes);
-                if passes & FOLD != 0 {
-                    changed |= self.prune();
-                }
-                if !changed {
-                    break;
+        let rounds = |m: &mut Self| {
+            if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
+                // Values merged in one round can make two joins the same in
+                // the next (a loop's registers that only go round), and a
+                // branch that goes one way leaves blocks with one way in.
+                for _ in 0..4 {
+                    let mut changed = m.merge(passes);
+                    if passes & FOLD != 0 {
+                        changed |= m.prune();
+                    }
+                    if !changed {
+                        break;
+                    }
                 }
             }
+        };
+        rounds(self);
+        // The reads made once above their blocks, and what they made alike
+        // (the handles and bounds of a slot) merged again.
+        if passes & HOIST != 0 && self.hoist_table_reads() {
+            rounds(self);
         }
         if passes & DEAD != 0 {
             self.drop_dead();
@@ -429,6 +443,34 @@ impl Module {
                 (bits == 32).then_some(f32::from_bits(x as u32))
             }
             _ => None,
+        }
+    }
+
+    /// Whether `v` is taken as a number and no infinity (`LARP_LEGACY_FINITE`, from Darner's
+    /// `assumed_finite`): a finite constant, a constant buffer, texture or buffer read, a sum,
+    /// product or select of such values (an overflow to infinity taken not to happen), or
+    /// another lane's copy of one; `depth` instructions deep at most.
+    pub(crate) fn assumed_finite(&self, v: V, depth: u32) -> bool {
+        if self.float_k(v).is_some_and(f32::is_finite) {
+            return true;
+        }
+        let (Some(depth), V::Inst(i)) = (depth.checked_sub(1), v) else { return false };
+        let of = |x: V| self.assumed_finite(x, depth);
+        let opcode = |args: &[V]| args.first().and_then(|a| self.int_k(*a)).map(|k| k.1);
+        let inst = &self.insts[i as usize];
+        let float = self.int_bits(inst.ty).is_none();
+        match &inst.op {
+            Op::Cast(Cast::Bitcast, x) => of(*x),
+            Op::Extract(V::Inst(j), _) => match &self.insts[*j as usize].op {
+                Op::Call(_, args) => matches!(opcode(args), Some(59..=66 | 73 | 68 | 139)),
+                _ => false,
+            },
+            Op::Bin(Bin::Mul | Bin::Add | Bin::Sub, a, b) if float => of(*a) && of(*b),
+            Op::Select(_, a, b) => of(*a) && of(*b),
+            Op::Call(_, args) if args.len() >= 2 && matches!(opcode(args), Some(117 | 118 | 122 | 123)) => {
+                of(args[1])
+            }
+            _ => false,
         }
     }
 
@@ -957,6 +999,219 @@ impl Module {
             }
         }
         true
+    }
+
+    /// [`HOIST`]: the reads of the host's own tables ([`Self::fixed_read`] of
+    /// any program) that compute the same place from the same values in
+    /// blocks none of which is above all the others are made once, at the
+    /// end of the nearest block above them all, with the arithmetic that
+    /// computes their place; each reads that one's result. [`FIXED`] merges
+    /// a read only into one above it, and the lowering reads a table's slot
+    /// again in each block a guard opens (in the heaviest mesh program, 84
+    /// reads of 35 places). Exact: the tables are the host's, never
+    /// written by a program, every place read is inside them (clamped to
+    /// their end), and what is computed on the way is pure, without a
+    /// division. A read where only one such block reads it stays. Returns
+    /// whether a read moved.
+    fn hoist_table_reads(&mut self) -> bool {
+        if self.blocks.is_empty() {
+            return false;
+        }
+        let effects = self.effects();
+        let tree = self.dominator_tree();
+        let n = self.blocks.len();
+        let mut parent = vec![usize::MAX; n];
+        let mut depth = vec![0u32; n];
+        for &b in &tree.order {
+            for &c in &tree.children[b] {
+                parent[c] = b;
+                depth[c] = depth[b] + 1;
+            }
+        }
+        let mut block_of = vec![usize::MAX; self.insts.len()];
+        for &b in &tree.order {
+            for &i in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
+                block_of[i as usize] = b;
+            }
+        }
+        let nearest_above = |mut a: usize, mut b: usize| {
+            while a != b {
+                if depth[a] >= depth[b] {
+                    a = parent[a];
+                } else {
+                    b = parent[b];
+                }
+            }
+            a
+        };
+        // What may be computed above where it was: pure, no division (a
+        // divisor the branch ruled out could be 0 there), or a table read.
+        let movable = |m: &Self, i: u32| match &m.insts[i as usize].op {
+            Op::Phi(_) => false,
+            Op::Bin(Bin::UDiv | Bin::SDiv | Bin::URem, ..) => false,
+            _ => m.class(&effects, i) == Effect::Pure || m.fixed_read(i, false),
+        };
+        // Value numbers: one for each computation of the same operation on
+        // the same numbers; any other value is a number of its own.
+        let mut numbers: HashMap<Vec<u64>, u32> = HashMap::new();
+        let mut of_value: HashMap<V, u32> = HashMap::new();
+        fn number(
+            m: &Module,
+            v: V,
+            movable: &dyn Fn(&Module, u32) -> bool,
+            numbers: &mut HashMap<Vec<u64>, u32>,
+            of_value: &mut HashMap<V, u32>,
+            depth: u32,
+        ) -> u32 {
+            if let Some(&k) = of_value.get(&v) {
+                return k;
+            }
+            let leaf = |numbers: &mut HashMap<Vec<u64>, u32>| {
+                let tag = match v {
+                    V::Global(x) => (0u64, x),
+                    V::Func(x) => (1, x),
+                    V::Const(x) => (2, x),
+                    V::Inst(x) => (3, x),
+                };
+                let next = numbers.len() as u32;
+                *numbers.entry(vec![u64::MAX, tag.0, u64::from(tag.1)]).or_insert(next)
+            };
+            let k = match v {
+                V::Inst(i) if depth < 64 && movable(m, i) => {
+                    let inst = &m.insts[i as usize];
+                    let mut sig = vec![u64::from(inst.ty.0)];
+                    let sub = |x: V, numbers: &mut HashMap<Vec<u64>, u32>, of_value: &mut HashMap<V, u32>| {
+                        u64::from(number(m, x, movable, numbers, of_value, depth + 1))
+                    };
+                    match &inst.op {
+                        Op::Bin(op, a, b) => {
+                            sig.extend([0, *op as u64]);
+                            let (a, b) = (sub(*a, numbers, of_value), sub(*b, numbers, of_value));
+                            sig.extend([a, b]);
+                        }
+                        Op::Cast(op, a) => {
+                            sig.extend([1, *op as u64]);
+                            sig.push(sub(*a, numbers, of_value));
+                        }
+                        Op::Cmp(p, a, b) => {
+                            sig.extend([2, u64::from(*p)]);
+                            let (a, b) = (sub(*a, numbers, of_value), sub(*b, numbers, of_value));
+                            sig.extend([a, b]);
+                        }
+                        Op::Select(c, a, b) => {
+                            sig.push(3);
+                            let c = sub(*c, numbers, of_value);
+                            let (a, b) = (sub(*a, numbers, of_value), sub(*b, numbers, of_value));
+                            sig.extend([c, a, b]);
+                        }
+                        Op::Extract(a, x) => {
+                            sig.extend([4, u64::from(*x)]);
+                            sig.push(sub(*a, numbers, of_value));
+                        }
+                        Op::Call(f, args) => {
+                            sig.extend([5, u64::from(*f)]);
+                            for &a in args {
+                                sig.push(sub(a, numbers, of_value));
+                            }
+                        }
+                        Op::Gep(ty, p, idx) => {
+                            sig.extend([6, u64::from(ty.0)]);
+                            sig.push(sub(*p, numbers, of_value));
+                            for &x in idx {
+                                sig.push(sub(x, numbers, of_value));
+                            }
+                        }
+                        Op::Load(p) => {
+                            sig.push(7);
+                            sig.push(sub(*p, numbers, of_value));
+                        }
+                        _ => unreachable!("movable"),
+                    }
+                    let next = numbers.len() as u32;
+                    *numbers.entry(sig).or_insert(next)
+                }
+                _ => leaf(numbers),
+            };
+            of_value.insert(v, k);
+            k
+        }
+        let mut groups: HashMap<u32, Vec<u32>> = HashMap::new();
+        for &b in &tree.order {
+            for &i in &self.blocks[b].body {
+                if self.fixed_read(i, false) {
+                    let k = number(self, V::Inst(i), &movable, &mut numbers, &mut of_value, 0);
+                    groups.entry(k).or_default().push(i);
+                }
+            }
+        }
+        let mut groups: Vec<Vec<u32>> = groups.into_values().filter(|g| g.len() > 1).collect();
+        groups.sort();
+        let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
+        let mut made: HashMap<(V, usize), V> = HashMap::new();
+        let mut changed = false;
+        for group in groups {
+            let blocks: Vec<usize> = group.iter().map(|&i| block_of[i as usize]).collect();
+            let above = blocks[1..].iter().fold(blocks[0], |a, &b| nearest_above(a, b));
+            // One of them above the others: [`FIXED`]'s.
+            if blocks.contains(&above) {
+                continue;
+            }
+            let first = V::Inst(group[0]);
+            let copy = self.copy_into(first, above, &movable, &block_of, &mut made);
+            for &i in &group {
+                repl[i as usize] = Some(copy);
+            }
+            changed = true;
+        }
+        if !changed {
+            return false;
+        }
+        // The copies are read as they are.
+        repl.resize(self.insts.len(), None);
+        let (blocks, insts) = (&mut self.blocks, &mut self.insts);
+        for blk in blocks.iter_mut() {
+            if let Some(Term::CondBr(c, t, f)) = blk.term {
+                blk.term = Some(Term::CondBr(resolve(&repl, c), t, f));
+            }
+            for &i in blk.phis.iter().chain(&blk.body) {
+                map_operands(&mut insts[i as usize].op, |v| resolve(&repl, v));
+            }
+        }
+        true
+    }
+
+    /// [`Self::hoist_table_reads`]: `v` computed at the end of block `to`, the
+    /// movable instructions it is made of copied there (once each for `to`,
+    /// by `made`); a value it is made of that is not movable is read as it
+    /// is (it lies in a block above `to`).
+    fn copy_into(
+        &mut self,
+        v: V,
+        to: usize,
+        movable: &dyn Fn(&Module, u32) -> bool,
+        block_of: &[usize],
+        made: &mut HashMap<(V, usize), V>,
+    ) -> V {
+        let V::Inst(i) = v else { return v };
+        if !movable(self, i) || block_of.get(i as usize).is_some_and(|&b| b == to) {
+            return v;
+        }
+        if let Some(&c) = made.get(&(v, to)) {
+            return c;
+        }
+        let Inst { ty, mut op } = self.insts[i as usize].clone();
+        let mut operands = Vec::new();
+        for_each_operand(&op, |x| operands.push(x));
+        let copies: Vec<V> = operands.iter().map(|&x| self.copy_into(x, to, movable, block_of, made)).collect();
+        let mut k = 0;
+        map_operands(&mut op, |_| {
+            let x = copies[k];
+            k += 1;
+            x
+        });
+        let c = self.push(to, ty, op);
+        made.insert((v, to), c);
+        c
     }
 
     /// [`FOLD`]: a branch on a constant goes one way. The side not taken

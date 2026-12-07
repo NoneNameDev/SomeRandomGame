@@ -1,0 +1,294 @@
+//! Runtime debug and diagnostics tools exposed in the F10 `[Debug]` tab.
+//!
+//! Includes:
+//! - Build-verified weather manager controls (Classic Weather Fix toggle and live
+//!   inspection/override of weather state `{set, cycle, entry}` for build 1.0.2.1).
+//! - Live memory and runtime actions (driver shader-cache working-set trim,
+//!   performance overlay toggle, process memory readout).
+//!
+//! Every image patch compares the exact expected instruction bytes first;
+//! unknown builds are left untouched.
+
+use std::sync::Mutex;
+
+/// Weather manager image offsets (build 1.0.2.1).
+const OFF_TYPES_COUNT: usize = 0x0ab4_6530; // u16: number of weather types
+const OFF_STATE_SET: usize = 0x0ab4_6548; // u32: active cycle set
+const OFF_STATE_CYCLE: usize = 0x0ab4_654c; // u32: active cycle
+const OFF_STATE_ENTRY: usize = 0x0ab4_6550; // u32: active entry / type index
+const MAX_CLASSIC_TYPES: u32 = 181;
+
+/// Same-length instruction rewrite site for the Classic Weather Fix.
+struct Site {
+    at: usize,
+    old: &'static str,
+    new: &'static str,
+}
+
+/// Six coordinated sites that switch the weather manager from the stuck cycle
+/// to walking all weather types on the game clock (`t * 67 % n`).
+const CLASSIC_SITES: [Site; 6] = [
+    Site {
+        at: 0x158_1320,
+        old: "488b1511525c09488d0c49448b4704488b4cca084b8d14800fb74cd110",
+        new: "448b47046bc0430fb70d02525c0981f9b50000007605b9b50000006690",
+    },
+    Site {
+        at: 0x158_13dd,
+        old: "488b44d008428b0480",
+        new: "4489c0660f1f440000",
+    },
+    Site {
+        at: 0x237_0f00,
+        old: "8b11488b052f567d08448b4104488d14524f8d0480488b54d0088b41084e8b4cc208420fb74cc210ffc831d2f7f1418b0491488d048048c1e004480305e7557d08c3",
+        new: "8b41080fb70d26567d0881f9b50000007605b9b50000006bd14301d083e84331d2f7f189d0488d048048c1e004480305f4557d08c3cccccccccccccccccccccccccc",
+    },
+    Site {
+        at: 0x5ea_b53a,
+        old: "448b050fb0c904488b44d008428b0480",
+        new: "8b0510b0c904662e0f1f840000000000",
+    },
+    Site {
+        at: 0x237_1eec,
+        old: "488b44d0088b0488",
+        new: "89c8660f1f440000",
+    },
+    Site {
+        at: 0x237_1f50,
+        old: "488b44d0088b0c88",
+        new: "89c9660f1f440000",
+    },
+];
+
+struct ImageState {
+    base: usize,
+    size: usize,
+    weather_supported: bool,
+    classic_weather: bool,
+}
+
+static IMAGE: Mutex<Option<ImageState>> = Mutex::new(None);
+
+fn hex_bytes(hex: &str) -> Vec<u8> {
+    (0..hex.len() / 2)
+        .map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).expect("valid hex"))
+        .collect()
+}
+
+fn bytes_match(base: usize, size: usize, at: usize, want: &[u8]) -> bool {
+    if at.checked_add(want.len()).is_none_or(|end| end > size) {
+        return false;
+    }
+    // SAFETY: range `[base + at, base + at + want.len())` is within the mapped title image.
+    unsafe { std::slice::from_raw_parts((base + at) as *const u8, want.len()) == want }
+}
+
+/// Registers the mapped title image for runtime debug controls and applies
+/// `LARP_WEATHER=classic` if requested in the environment.
+pub fn init(base: usize, size: usize) {
+    let supported = size > OFF_STATE_ENTRY + 4
+        && CLASSIC_SITES
+            .iter()
+            .all(|s| bytes_match(base, size, s.at, &hex_bytes(s.old)));
+
+    let mut guard = IMAGE.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = Some(ImageState {
+        base,
+        size,
+        weather_supported: supported,
+        classic_weather: false,
+    });
+    drop(guard);
+
+    if let Ok(mode) = std::env::var("LARP_WEATHER") {
+        match mode.trim().to_ascii_lowercase().as_str() {
+            "" | "off" | "0" => {}
+            "classic" => match set_classic_weather(true) {
+                Ok(msg) => println!("title patch    {msg}"),
+                Err(msg) => println!("title patch    {msg}"),
+            },
+            other => {
+                println!("title patch    LARP_WEATHER={other} is not known (off, classic)");
+            }
+        }
+    }
+}
+
+/// Returns `(base, size, weather_supported)` if an image has been registered.
+pub fn image_info() -> Option<(usize, usize, bool)> {
+    let guard = IMAGE.lock().unwrap_or_else(|e| e.into_inner());
+    guard.as_ref().map(|i| (i.base, i.size, i.weather_supported))
+}
+
+/// Whether the weather manager offsets match the loaded title build.
+pub fn weather_supported() -> bool {
+    let guard = IMAGE.lock().unwrap_or_else(|e| e.into_inner());
+    guard.as_ref().is_some_and(|i| i.weather_supported)
+}
+
+/// Whether the Classic Weather Fix patch is currently active.
+pub fn classic_weather_enabled() -> bool {
+    let guard = IMAGE.lock().unwrap_or_else(|e| e.into_inner());
+    guard.as_ref().is_some_and(|i| i.classic_weather)
+}
+
+/// Enables or disables the Classic Weather Fix patch at runtime.
+pub fn set_classic_weather(enable: bool) -> Result<String, String> {
+    let mut guard = IMAGE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(img) = guard.as_mut() else {
+        return Err("No title image registered.".into());
+    };
+    if !img.weather_supported {
+        return Err("Classic Weather Fix unavailable: title bytes do not match build 1.0.2.1.".into());
+    }
+    if img.classic_weather == enable {
+        return Ok(if enable {
+            "Classic Weather Fix is already enabled.".into()
+        } else {
+            "Classic Weather Fix is already disabled.".into()
+        });
+    }
+
+    let check_all = CLASSIC_SITES.iter().all(|s| {
+        let expect = if enable { hex_bytes(s.old) } else { hex_bytes(s.new) };
+        bytes_match(img.base, img.size, s.at, &expect)
+    });
+    if !check_all {
+        return Err("Classic Weather Fix skipped: unexpected bytes at one or more sites.".into());
+    }
+
+    for site in &CLASSIC_SITES {
+        let (expect, write) = if enable {
+            (hex_bytes(site.old), hex_bytes(site.new))
+        } else {
+            (hex_bytes(site.new), hex_bytes(site.old))
+        };
+        // SAFETY: exact same-length whole-instruction replacement verified above.
+        if let Err(e) = unsafe { larp_loader::patch(img.base + site.at, &expect, &write) } {
+            return Err(format!("Weather patch failed at +{:#x}: {e}", site.at));
+        }
+    }
+
+    img.classic_weather = enable;
+    if enable {
+        Ok("Classic Weather Fix enabled: weather now walks all weather types.".into())
+    } else {
+        Ok("Classic Weather Fix disabled: restored original weather cycle.".into())
+    }
+}
+
+/// Live snapshot of the title's weather manager state.
+#[derive(Debug, Clone, Copy)]
+pub struct WeatherState {
+    pub types_count: u16,
+    pub set: u32,
+    pub cycle: u32,
+    pub entry: u32,
+}
+
+/// Reads the live weather manager globals if the build is supported.
+pub fn read_weather() -> Option<WeatherState> {
+    let guard = IMAGE.lock().unwrap_or_else(|e| e.into_inner());
+    let img = guard.as_ref()?;
+    if !img.weather_supported || img.size <= OFF_STATE_ENTRY + 4 {
+        return None;
+    }
+    // SAFETY: offsets verified within mapped image for build 1.0.2.1.
+    unsafe {
+        let types_count = std::ptr::read_volatile((img.base + OFF_TYPES_COUNT) as *const u16);
+        let set = std::ptr::read_volatile((img.base + OFF_STATE_SET) as *const u32);
+        let cycle = std::ptr::read_volatile((img.base + OFF_STATE_CYCLE) as *const u32);
+        let entry = std::ptr::read_volatile((img.base + OFF_STATE_ENTRY) as *const u32);
+        Some(WeatherState {
+            types_count,
+            set,
+            cycle,
+            entry,
+        })
+    }
+}
+
+/// Steps the weather entry index by `delta` (wrapping within available types).
+pub fn step_weather_entry(delta: i32) -> Result<u32, String> {
+    let guard = IMAGE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(img) = guard.as_ref() else {
+        return Err("No title image registered.".into());
+    };
+    if !img.weather_supported {
+        return Err("Weather state unavailable on this build.".into());
+    }
+    // SAFETY: aligned u16/u32 reads & write inside verified title globals.
+    unsafe {
+        let count = std::ptr::read_volatile((img.base + OFF_TYPES_COUNT) as *const u16) as u32;
+        let limit = if count > 0 {
+            count.min(MAX_CLASSIC_TYPES)
+        } else {
+            MAX_CLASSIC_TYPES
+        };
+        let cur = std::ptr::read_volatile((img.base + OFF_STATE_ENTRY) as *const u32);
+        let next = ((cur as i64 + i64::from(delta)).rem_euclid(i64::from(limit))) as u32;
+        std::ptr::write_volatile((img.base + OFF_STATE_ENTRY) as *mut u32, next);
+        Ok(next)
+    }
+}
+
+/// Steps the weather cycle index by `delta` (clamped to `0..=64`).
+pub fn step_weather_cycle(delta: i32) -> Result<u32, String> {
+    let guard = IMAGE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(img) = guard.as_ref() else {
+        return Err("No title image registered.".into());
+    };
+    if !img.weather_supported {
+        return Err("Weather state unavailable on this build.".into());
+    }
+    // SAFETY: aligned u32 read & write inside verified title globals.
+    unsafe {
+        let cur = std::ptr::read_volatile((img.base + OFF_STATE_CYCLE) as *const u32);
+        let next = (cur as i64 + i64::from(delta)).clamp(0, 64) as u32;
+        std::ptr::write_volatile((img.base + OFF_STATE_CYCLE) as *mut u32, next);
+        Ok(next)
+    }
+}
+
+/// Steps the weather set index by `delta` (clamped to `0..=16`).
+pub fn step_weather_set(delta: i32) -> Result<u32, String> {
+    let guard = IMAGE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(img) = guard.as_ref() else {
+        return Err("No title image registered.".into());
+    };
+    if !img.weather_supported {
+        return Err("Weather state unavailable on this build.".into());
+    }
+    // SAFETY: aligned u32 read & write inside verified title globals.
+    unsafe {
+        let cur = std::ptr::read_volatile((img.base + OFF_STATE_SET) as *const u32);
+        let next = (cur as i64 + i64::from(delta)).clamp(0, 16) as u32;
+        std::ptr::write_volatile((img.base + OFF_STATE_SET) as *mut u32, next);
+        Ok(next)
+    }
+}
+
+/// Returns current process RAM usage `(working_set_mb, private_commit_mb)`.
+pub fn process_ram_mb() -> Option<(u64, u64)> {
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // SAFETY: zero-initialized Win32 struct with valid cb size.
+    let mut counters: PROCESS_MEMORY_COUNTERS_EX = unsafe { std::mem::zeroed() };
+    counters.cb = size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+    let ok = unsafe {
+        K32GetProcessMemoryInfo(
+            GetCurrentProcess(),
+            (&mut counters as *mut PROCESS_MEMORY_COUNTERS_EX).cast(),
+            counters.cb,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    Some((
+        (counters.WorkingSetSize as u64) >> 20,
+        (counters.PrivateUsage as u64) >> 20,
+    ))
+}

@@ -400,6 +400,30 @@ fn translate_programs(
     }
 }
 
+/// `LARP_TRANSLATE_SAVE=<dir>`: each translation written there as
+/// `<hash>.<stage>.dxil` (the hash a run's log and `LARP_CARD_TIMES` name
+/// the program by), before any replacement of ours; with
+/// `LARP_TRANSLATE_ONLY=<hash>,...` only those. For reading the code the
+/// card runs for a program, and comparing it between translator changes.
+fn save_translation(hash: &str, stage: HwStage, dxil: &[u8]) {
+    static TARGET: std::sync::OnceLock<Option<(PathBuf, Vec<String>)>> = std::sync::OnceLock::new();
+    let target = TARGET.get_or_init(|| {
+        let dir = PathBuf::from(std::env::var_os("LARP_TRANSLATE_SAVE")?);
+        std::fs::create_dir_all(&dir).ok()?;
+        let only = std::env::var("LARP_TRANSLATE_ONLY")
+            .unwrap_or_default()
+            .split(',')
+            .map(|h| h.trim().to_ascii_lowercase())
+            .filter(|h| !h.is_empty())
+            .collect();
+        Some((dir, only))
+    });
+    let Some((dir, only)) = target else { return };
+    if only.is_empty() || only.iter().any(|h| h == hash) {
+        let _ = std::fs::write(dir.join(format!("{hash}.{stage:?}.dxil")), dxil);
+    }
+}
+
 /// [`translate_programs`] of one program: whether it was emitted.
 fn translate_program(
     container: &Container,
@@ -479,6 +503,7 @@ fn translate_program(
                     Ok(mut shader) => {
                         *counter(t, p.stage, 1) += 1;
                         emitted = true;
+                        save_translation(hash, p.stage, &shader.dxil);
                         // Kills whose killed lanes go on with their quad.
                         let [by_quad, on] = emit::live_quads_lowered();
                         if by_quad + on > 0 {

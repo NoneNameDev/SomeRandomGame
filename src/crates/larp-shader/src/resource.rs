@@ -56,6 +56,12 @@ const RAW: [&str; 5] = [
     "an address from a phi",
 ];
 
+/// `LARP_MOVREL_WATERFALL` (default ON; `=0` disables): see [`track`]. In [`crate::SWITCHES`].
+fn movrel_waterfall_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_MOVREL_WATERFALL").is_none_or(|v| v != "0"))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Source {
     /// Dwords `first..` of what the scalar load at `load` reads (see
@@ -362,6 +368,40 @@ pub fn track(
             out.waterfall.compares.extend(proof.compares);
             out.waterfall.reads.extend(proof.reads);
             out.waterfall.loads.extend(loads);
+        }
+    }
+    // `LARP_MOVREL_WATERFALL` (default ON; `=0` disables): waterfall loops over an M0 register
+    // index (`v_movrels`/`v_movreld`). Proven like a descriptor's waterfall loop, one pass
+    // serves every lane instead of looping per distinct index over the whole register range.
+    if movrel_waterfall_on() {
+        let mut movrel_at = std::collections::BTreeMap::<usize, (Vec<usize>, Vec<Value>)>::new();
+        for (b, block) in p.blocks.iter().enumerate() {
+            for (i, inst) in block.insts.iter().enumerate() {
+                if !inst.name().starts_with("v_movrel") {
+                    continue;
+                }
+                let Some(m0) = inst.read(Reg::S(crate::ir::M0)) else {
+                    continue;
+                };
+                let Term::Value(x) = t.origin(m0) else {
+                    continue;
+                };
+                if t.first_lane_source(x).is_none() || t.defs[x.0 as usize].is_none_or(|at| at.0 != b) {
+                    continue;
+                }
+                let (accesses, reads) = movrel_at.entry(b).or_default();
+                accesses.push(i);
+                if !reads.contains(&x) {
+                    reads.push(x);
+                }
+            }
+        }
+        for (block, (accesses, mut reads)) in movrel_at {
+            reads.sort_unstable();
+            if let Ok(proof) = t.waterfall(block, &accesses, &reads) {
+                out.waterfall.compares.extend(proof.compares);
+                out.waterfall.reads.extend(proof.reads);
+            }
         }
     }
     out.lane_copied = t.lane_copied.take();

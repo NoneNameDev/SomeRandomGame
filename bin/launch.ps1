@@ -13,7 +13,10 @@
 # submission thread's waits by reason (larp_gpu::host debug lines), into logs\play-measure.log.
 # -Set 'NAME=value', ... sets LARP_* switches for this run alone (A/B tests), after those above:
 # the switches of the shell this is started in are not taken over.
-param([switch]$Intro, [switch]$SeriesS, [switch]$Diag, [switch]$Measure, [string[]]$Set = @())
+# -Nsight starts nothing: it prints, and writes to logs\nsight-launch.txt, what a GPU profiler that
+# launches the program itself (NVIDIA Nsight Graphics) needs: the executable, its arguments, the working
+# folder and the environment of this run (frame generation off, which a frame capture does not take).
+param([switch]$Intro, [switch]$SeriesS, [switch]$Diag, [switch]$Measure, [switch]$Nsight, [string[]]$Set = @())
 $ErrorActionPreference = 'Stop'
 $bin = $PSScriptRoot
 $here = Split-Path -Parent $bin
@@ -50,6 +53,7 @@ if ($opt['perf_overlay'] -eq 'on') { $env:LARP_PERF_OVERLAY = '1' }
 if ($opt['keep_drawn'] -ne 'default') { $env:LARP_KEEP_DRAWN = $opt['keep_drawn'] }
 if ($opt['dlss_preset'] -ne 'default') { $env:LARP_DLSS_PRESET = $opt['dlss_preset'].ToUpperInvariant() }
 if ($opt['dsp_convolution'] -eq 'off') { $env:LARP_DSP_CONVOLUTION = '0' }
+if ($opt['vec_loads'] -eq 'all') { $env:LARP_VEC_LOADS = 'all' }
 
 $logs = Join-Path $here 'logs'
 New-Item -ItemType Directory -Force $env:LARP_CACHE_DIR, $env:LARP_DATA_DIR, $logs | Out-Null
@@ -60,7 +64,8 @@ if ($Measure) {
     $env:LARP_LOG = 'info,larp_gpu::host=debug,larp_gpu::reflex=debug'
     Write-Host 'measuring run: frame generation off, card times on, submission waits logged'
 }
-foreach ($pair in $Set) {
+# (Started with -File, a list comes as one string: split before each LARP_ name.)
+foreach ($pair in (($Set -join ',') -split ',(?=LARP_)' | Where-Object { $_ })) {
     if ($pair -notmatch '^(LARP_[A-Z0-9_]+)=(.*)$') { throw "-Set takes LARP_NAME=value, not $pair" }
     Set-Item -Path "env:$($Matches[1])" -Value $Matches[2]
     Write-Host "this run: $($Matches[1])=$($Matches[2])"
@@ -83,6 +88,26 @@ if ($Diag -and (Test-Path (Join-Path $bin 'larp-diag.exe'))) {
     $exe = Join-Path $bin 'larp-diag.exe'
     $env:LARP_LOG = 'info,larp=debug'
     Write-Host 'diagnostics build: larp-diag.exe'
+}
+if ($Nsight) {
+    $env:LARP_FRAME_GENERATION = 'off'
+    # Host pipelines named by their console shaders' hashes (the names LARP_CARD_TIMES uses).
+    $env:LARP_NAME_OBJECTS = '1'
+    $vars = Get-ChildItem env:LARP_* | Sort-Object Name
+    $out = Join-Path $logs 'nsight-launch.txt'
+    $text = @(
+        "Application Executable: $exe"
+        "Command Line Arguments: $($args_ -join ' ')"
+        "Working Directory:      $here"
+        'Environment (one per line):'
+        ($vars | ForEach-Object { "  $($_.Name)=$($_.Value)" })
+        'Environment (one line):'
+        (($vars | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ';')
+    )
+    $text | Set-Content -LiteralPath $out -Encoding utf8
+    $text | ForEach-Object { Write-Host $_ }
+    Write-Host "written to $out"
+    exit 0
 }
 $p = Start-Process -FilePath $exe -ArgumentList $args_ -NoNewWindow -PassThru `
     -RedirectStandardOutput $log -RedirectStandardError "$log.err"

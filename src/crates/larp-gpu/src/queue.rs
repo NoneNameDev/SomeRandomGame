@@ -77,6 +77,9 @@ static WAITING: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new())
 /// being freed while a pass reads it from its copy of [`WAITING`]
 /// ([`release`]).
 static RELEASING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// Set when a non-blocking `release_held` caller sees `RELEASING` held so the
+/// current holder runs one more pass before leaving (`LARP_OPT_RELEASE_HELD`).
+static RECHECK: AtomicBool = AtomicBool::new(false);
 
 /// Who waits to take [`RELEASING`] ([`RELEASE_WAITED`]'s places).
 #[derive(Clone, Copy)]
@@ -329,8 +332,34 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
     if lock(&WAITING).is_empty() {
         return;
     }
+    let opt = crate::perf_flags::opt_release_held();
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Release);
-    let _one = releasing(by);
+    let mut guard = if opt && !all && !matches!(by, Releaser::Fence | Releaser::Present) {
+        RECHECK.store(true, Ordering::SeqCst);
+        match RELEASING.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return,
+        }
+    } else {
+        releasing(by)
+    };
+    loop {
+        RECHECK.store(false, Ordering::SeqCst);
+        drain_held(all);
+        drop(guard);
+        if !opt || !RECHECK.load(Ordering::SeqCst) {
+            break;
+        }
+        guard = match RELEASING.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => break,
+        };
+    }
+}
+
+fn drain_held(all: bool) {
     // Whether a queue is left standing at a memory value: the last pass
     // over the queues says (it moves nothing).
     let mut at_value;

@@ -44,10 +44,10 @@ pub(super) struct Menu {
     open: bool,
     page: usize,
     /// Per page: the option the cursor is on and the first one shown.
-    cursor: [usize; 2],
-    top: [usize; 2],
+    cursor: [usize; TAB_COUNT],
+    top: [usize; TAB_COUNT],
     /// While a value is being chosen: its index in the option's picks
-    /// (0 the default).
+    /// (0 the default). On the Debug tab, `Some(0)` means live-stepping.
     edit: Option<usize>,
     /// What was held at the last poll.
     held: u32,
@@ -55,11 +55,58 @@ pub(super) struct Menu {
     repeat: Option<(u32, Instant)>,
     /// Closed, and the title gets nothing until all is let go.
     swallow: bool,
-    /// A line for the next panel (a refused change).
+    /// A line for the next panel (a refused change or debug action result).
     note: Option<String>,
 }
 
 const PAGES: [Page; 2] = [Page::Picture, Page::Untested];
+const DEBUG_PAGE: usize = 2;
+const TAB_COUNT: usize = 3;
+const TAB_NAMES: [&str; TAB_COUNT] = ["Picture", "Untested", "Debug"];
+
+struct DebugItem {
+    label: &'static str,
+    about: &'static str,
+    badge: &'static str,
+}
+
+const DEBUG_ITEMS: [DebugItem; 7] = [
+    DebugItem {
+        label: "Classic Weather Fix",
+        about: "Patches the weather manager (build 1.0.2.1) to walk all weather types on the game clock instead of staying stuck on one cycle.",
+        badge: "live",
+    },
+    DebugItem {
+        label: "Weather Entry",
+        about: "Live weather entry / type index. Press Enter to step live: Left/Right by 1, Up/Down by 10.",
+        badge: "live",
+    },
+    DebugItem {
+        label: "Weather Cycle",
+        about: "Live weather cycle index in the weather manager state. Press Enter, then Left/Right to step.",
+        badge: "live",
+    },
+    DebugItem {
+        label: "Weather Set",
+        about: "Live weather set index in the weather manager state. Press Enter, then Left/Right to step.",
+        badge: "live",
+    },
+    DebugItem {
+        label: "Trim Driver RAM Cache",
+        about: "Evicts mapped GPU driver shader-cache files (DXCache / D3DSCache / NV_Cache) from process Working Set RAM.",
+        badge: "action",
+    },
+    DebugItem {
+        label: "Perf Overlay (F9)",
+        about: "Shows or hides the top-left performance and memory telemetry panel.",
+        badge: "live",
+    },
+    DebugItem {
+        label: "Process RAM (WS / Commit)",
+        about: "Current working set and private committed memory of this process. Press Enter to refresh.",
+        badge: "info",
+    },
+];
 
 /// The options of page `page`, by index into the state's: not one given
 /// at the launch alone.
@@ -139,6 +186,10 @@ fn close(s: &mut State) {
 
 fn act_on(s: &mut State, act: u32) {
     let page = s.menu.page;
+    if page == DEBUG_PAGE {
+        act_on_debug(s, act);
+        return;
+    }
     let list = on_page(s, page);
     let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
     let Some(&o) = list.get(at) else { return };
@@ -162,9 +213,9 @@ fn act_on(s: &mut State, act: u32) {
     } else if act & DOWN != 0 {
         s.menu.cursor[page] = (at + 1) % list.len();
     } else if act & (LEFT | PREV_PAGE) != 0 {
-        s.menu.page = (page + PAGES.len() - 1) % PAGES.len();
+        s.menu.page = (page + TAB_COUNT - 1) % TAB_COUNT;
     } else if act & (RIGHT | NEXT_PAGE) != 0 {
-        s.menu.page = (page + 1) % PAGES.len();
+        s.menu.page = (page + 1) % TAB_COUNT;
     } else if act & CONFIRM != 0 {
         match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
             Some(var) => {
@@ -186,6 +237,88 @@ fn act_on(s: &mut State, act: u32) {
         *top = at;
     } else if at >= *top + VISIBLE {
         *top = at + 1 - VISIBLE;
+    }
+}
+
+fn act_on_debug(s: &mut State, act: u32) {
+    let at = s.menu.cursor[DEBUG_PAGE].min(DEBUG_ITEMS.len() - 1);
+    if s.menu.edit.is_some() {
+        if act & (CONFIRM | BACK) != 0 {
+            s.menu.edit = None;
+            return;
+        }
+        let step = if act & LEFT != 0 {
+            -1
+        } else if act & RIGHT != 0 {
+            1
+        } else if act & UP != 0 {
+            -10
+        } else if act & DOWN != 0 {
+            10
+        } else {
+            0
+        };
+        if step != 0 {
+            let res = match at {
+                1 => crate::debug::step_weather_entry(step).map(|v| format!("Weather entry -> #{v}")),
+                2 => crate::debug::step_weather_cycle(step.clamp(-1, 1)).map(|v| format!("Weather cycle -> #{v}")),
+                3 => crate::debug::step_weather_set(step.clamp(-1, 1)).map(|v| format!("Weather set -> #{v}")),
+                _ => Ok(String::new()),
+            };
+            s.menu.note = Some(match res {
+                Ok(msg) => msg,
+                Err(err) => err,
+            });
+        }
+        return;
+    }
+
+    s.menu.note = None;
+    if act & UP != 0 {
+        s.menu.cursor[DEBUG_PAGE] = (at + DEBUG_ITEMS.len() - 1) % DEBUG_ITEMS.len();
+    } else if act & DOWN != 0 {
+        s.menu.cursor[DEBUG_PAGE] = (at + 1) % DEBUG_ITEMS.len();
+    } else if act & (LEFT | PREV_PAGE) != 0 {
+        s.menu.page = (DEBUG_PAGE + TAB_COUNT - 1) % TAB_COUNT;
+    } else if act & (RIGHT | NEXT_PAGE) != 0 {
+        s.menu.page = (DEBUG_PAGE + 1) % TAB_COUNT;
+    } else if act & BACK != 0 {
+        close(s);
+    } else if act & CONFIRM != 0 {
+        match at {
+            0 => {
+                let target = !crate::debug::classic_weather_enabled();
+                s.menu.note = Some(match crate::debug::set_classic_weather(target) {
+                    Ok(msg) | Err(msg) => msg,
+                });
+            }
+            1 | 2 | 3 => {
+                if crate::debug::weather_supported() {
+                    s.menu.edit = Some(0);
+                } else {
+                    s.menu.note = Some("Weather controls unavailable: title bytes do not match build 1.0.2.1.".into());
+                }
+            }
+            4 => {
+                let (freed, views) = larp_gpu::drivercache::trim_now();
+                s.menu.note = Some(if views == 0 {
+                    "No mapped driver shader-cache views found in process memory.".into()
+                } else {
+                    format!("Trimmed {views} driver cache views (-{freed} MB RAM working set).")
+                });
+            }
+            5 => {
+                larp_gpu::overlay::perf::toggle();
+                let state_str = if larp_gpu::overlay::perf::shown() { "shown" } else { "hidden" };
+                s.menu.note = Some(format!("Performance overlay (F9): {state_str}."));
+            }
+            6 => {
+                if let Some((ws, commit)) = crate::debug::process_ram_mb() {
+                    s.menu.note = Some(format!("Process RAM: {ws} MB working set / {commit} MB private commit."));
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -271,13 +404,10 @@ fn when_text(when: When) -> (&'static str, Tone) {
 /// The panel for the menu as it stands, shown from the next present.
 fn show(s: &State) {
     let page = s.menu.page;
-    let list = on_page(s, page);
-    let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
-    let top = s.menu.top[page];
     let mut rows = Vec::new();
     let mut title = vec![span(1, "Settings", Tone::Heading)];
-    let mut column = 46;
-    for (i, name) in ["Picture", "Untested"].iter().enumerate() {
+    let mut column = 38;
+    for (i, name) in TAB_NAMES.iter().enumerate() {
         let tone = if i == page { Tone::Value } else { Tone::Dim };
         let text = if i == page {
             format!("[{name}]")
@@ -289,6 +419,13 @@ fn show(s: &State) {
         column += width;
     }
     rows.push(row(Band::Title, title));
+    if page == DEBUG_PAGE {
+        show_debug(s, rows);
+        return;
+    }
+    let list = on_page(s, page);
+    let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
+    let top = s.menu.top[page];
     let about_page = match PAGES[page] {
         Page::Picture => "Read in the title's code.",
         Page::Untested => "Read by the title; their effect on this host is not known.",
@@ -393,6 +530,109 @@ fn show(s: &State) {
         "Left/Right choose   A/Enter set   B/Esc cancel"
     } else {
         "Up/Down move   Left/Right page   A/Enter change   B/Esc close   F10 hide"
+    };
+    rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
+    overlay::show(Panel {
+        columns: COLUMNS,
+        rows,
+    });
+}
+
+fn show_debug(s: &State, mut rows: Vec<Row>) {
+    let at = s.menu.cursor[DEBUG_PAGE].min(DEBUG_ITEMS.len() - 1);
+    let weather = crate::debug::read_weather();
+    let classic = crate::debug::classic_weather_enabled();
+    let ram = crate::debug::process_ram_mb();
+    let perf_on = larp_gpu::overlay::perf::shown();
+
+    rows.push(row(
+        Band::Plain,
+        vec![
+            span(1, "Live runtime tools, weather controls, and memory actions.", Tone::Dim),
+            span(WHEN_AT + 6, format!("{}/{}", at + 1, DEBUG_ITEMS.len()), Tone::Dim),
+        ],
+    ));
+    rows.push(rule());
+
+    for slot in 0..VISIBLE {
+        let Some(item) = DEBUG_ITEMS.get(slot) else {
+            rows.push(row(Band::Plain, Vec::new()));
+            continue;
+        };
+        let selected = slot == at;
+        let editing = selected && s.menu.edit.is_some();
+        let label_tone = if selected { Tone::Heading } else { Tone::Text };
+        let (val_text, val_tone) = match slot {
+            0 => {
+                if weather.is_some() {
+                    (if classic { "on".into() } else { "off".into() }, if classic { Tone::Now } else { Tone::Value })
+                } else {
+                    ("n/a".into(), Tone::Fixed)
+                }
+            }
+            1 => match weather {
+                Some(w) => {
+                    let s_val = format!("#{} / {}", w.entry, w.types_count);
+                    (if editing { format!("< {s_val} >") } else { s_val }, Tone::Value)
+                }
+                None => ("n/a".into(), Tone::Fixed),
+            },
+            2 => match weather {
+                Some(w) => {
+                    let s_val = format!("#{}", w.cycle);
+                    (if editing { format!("< {s_val} >") } else { s_val }, Tone::Value)
+                }
+                None => ("n/a".into(), Tone::Fixed),
+            },
+            3 => match weather {
+                Some(w) => {
+                    let s_val = format!("#{}", w.set);
+                    (if editing { format!("< {s_val} >") } else { s_val }, Tone::Value)
+                }
+                None => ("n/a".into(), Tone::Fixed),
+            },
+            4 => ("[Run Trim]".into(), Tone::Now),
+            5 => (
+                if perf_on { "shown".into() } else { "hidden".into() },
+                if perf_on { Tone::Now } else { Tone::Value },
+            ),
+            6 => match ram {
+                Some((ws, commit)) => (format!("{ws} / {commit} MB"), Tone::Value),
+                None => ("n/a".into(), Tone::Dim),
+            },
+            _ => (String::new(), Tone::Dim),
+        };
+        let spans = vec![
+            span(LABEL_AT, item.label, label_tone),
+            span(VALUE_AT, val_text, val_tone),
+            span(WHEN_AT, item.badge, Tone::Now),
+        ];
+        rows.push(row(
+            if selected { Band::Selected } else { Band::Plain },
+            spans,
+        ));
+    }
+
+    rows.push(rule());
+    let mut about = wrap(DEBUG_ITEMS[at].about, (COLUMNS - 2) as usize);
+    about.resize(ABOUT_ROWS, String::new());
+    for line in about.into_iter().take(ABOUT_ROWS) {
+        rows.push(row(Band::Plain, vec![span(1, line, Tone::Text)]));
+    }
+    let build_line = match crate::debug::image_info() {
+        Some((base, size, true)) => format!("Title image: {base:#x} ({} MB) — weather hooks ready (1.0.2.1).", size >> 20),
+        Some((base, size, false)) => format!("Title image: {base:#x} ({} MB) — weather offsets not matched.", size >> 20),
+        None => "Title image: not registered.".into(),
+    };
+    rows.push(row(Band::Plain, vec![span(1, build_line, Tone::Dim)]));
+    rows.push(row(Band::Plain, Vec::new()));
+    let note = s.menu.note.clone().unwrap_or_default();
+    rows.push(row(Band::Plain, vec![span(1, note, Tone::Now)]));
+    rows.push(rule());
+    let hints = if s.menu.edit.is_some() {
+        "Left/Right +/-1   Up/Down +/-10   A/Enter or B/Esc done"
+    } else {
+        "Up/Down move   Left/Right page   A/Enter run/toggle   B/Esc close   F10 hide"
     };
     rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
     overlay::show(Panel {

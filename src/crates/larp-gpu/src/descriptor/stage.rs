@@ -1399,11 +1399,27 @@ pub(crate) fn take(r: &Record, live: &Live) -> Got {
             {
                 return Got::Staged(taken);
             }
-            take_entry(r, true)
+            let got = take_entry(r, true);
+            // A record named by the ring whose slot was taken again: must be
+            // none (`super::setnames`).
+            if matches!(got, Got::Gone) && super::is_ring_named(r.i, r.generation) {
+                super::setnames::gone();
+            }
+            got
         }
         MIP => take_entry(r, true),
         _ => Got::Gone,
     }
+}
+
+/// (`LARP_VIEW_SHAPES`) Whether `view`, a placed buffer view, lies in the
+/// title's graphics heap (per-frame memory, as [`carry`] makes its slot).
+pub(super) fn per_frame(view: &View) -> bool {
+    let Some((start, end)) = range(view) else { return false };
+    with_mine(|m| {
+        m.begin();
+        within(&m.heap, start, end)
+    })
 }
 
 /// The staged view record `r` names, if there is one now; none made. For

@@ -25,6 +25,8 @@ mod texheap;
 mod barriers;
 mod byteviews;
 pub mod nvprofile;
+pub mod drivercache;
+pub(crate) mod perf_flags;
 mod pix;
 mod made;
 mod heaps;
@@ -54,6 +56,7 @@ pub mod dlssfg;
 pub mod ffx;
 pub mod fsr;
 mod fsrfg;
+mod mfg;
 pub mod capture;
 pub mod console;
 pub mod copyback;
@@ -99,6 +102,13 @@ pub mod shader_replace;
 pub mod sharpen;
 mod memory;
 mod shadow;
+/// `LARP_COPY_SLABS`: small host copies cut from standing heaps made by a
+/// worker; `LARP_ONE_MAKER`: one thread makes a given new copy. On by
+/// default (`0` turns each off).
+mod copyslab;
+/// `LARP_BUFFER_AHEAD`: the host copy of a buffer whose view the title
+/// writes is made by a worker ahead of the draw. On by default (`0` off).
+mod bufahead;
 mod safecopy;
 mod staging;
 mod cullfirst;

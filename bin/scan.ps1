@@ -83,7 +83,7 @@ public static class MemScan {
                 && ((mbi.Protect & (PAGE_GUARD | PAGE_NOCACHE | PAGE_WRITECOMBINE)) == 0)
                 && (((mbi.Protect & 0xFF) == PAGE_READWRITE) || ((mbi.Protect & 0xFF) == PAGE_WRITECOPY));
 
-            if (rw && rSize <= 256UL * 1024 * 1024) {
+            if (rw && rSize <= 4096UL * 1024 * 1024) {
                 ulong off = 0;
                 while (off < rSize) {
                     int toRead = (int)Math.Min((ulong)chunk.Length, rSize - off);

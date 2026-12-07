@@ -29,17 +29,6 @@ const OFF_CLOCK_HOUR: usize = OFF_CLOCK_BASE + 0x10; // i32 (0..23)
 const OFF_CLOCK_MIN: usize = OFF_CLOCK_BASE + 0x14; // i32 (0..59)
 const OFF_CLOCK_SEC: usize = OFF_CLOCK_BASE + 0x18; // i32 (0..59)
 
-/// Player cash 2-level pointer chains (build 1.0.2.1):
-/// `[[base + rva] + off1] + off2 -> i32`.
-const CASH_CHAINS: [(usize, usize, usize); 2] = [
-    (0x098c_26d0, 0x280, 0xe7b8),
-    (0x098c_26f8, 0x250, 0xe7b8),
-];
-
-fn ptr_ok(p: usize) -> bool {
-    p >= 0x1_0000 && p < 0x7fff_ffff_0000 && (p & 7) == 0
-}
-
 /// Same-length instruction rewrite site for the Classic Weather Fix.
 struct Site {
     at: usize,
@@ -414,56 +403,4 @@ pub fn toggle_freeze_time() -> Result<bool, String> {
     }
     FREEZE_TIME.store(next, Ordering::Relaxed);
     Ok(next)
-}
-
-/// Resolves the live player cash pointer (`*mut i32`) on build 1.0.2.1.
-fn resolve_cash_ptr() -> Option<*mut i32> {
-    let guard = IMAGE.lock().unwrap_or_else(|e| e.into_inner());
-    let img = guard.as_ref()?;
-    if !img.clock_supported {
-        return None;
-    }
-    let base = img.base;
-    let size = img.size;
-    drop(guard);
-
-    for &(rva, off1, off2) in &CASH_CHAINS {
-        if rva + 8 > size {
-            continue;
-        }
-        // SAFETY: verified build 1.0.2.1 static pointer chain; each hop checked with `ptr_ok`.
-        unsafe {
-            let p1 = std::ptr::read_volatile((base + rva) as *const usize);
-            if !ptr_ok(p1) {
-                continue;
-            }
-            let p2 = std::ptr::read_volatile((p1 + off1) as *const usize);
-            if !ptr_ok(p2) {
-                continue;
-            }
-            return Some((p2 + off2) as *mut i32);
-        }
-    }
-    None
-}
-
-/// Reads current player cash if available.
-pub fn read_cash() -> Option<i32> {
-    let ptr = resolve_cash_ptr()?;
-    // SAFETY: validated 2-level pointer chain for build 1.0.2.1.
-    Some(unsafe { std::ptr::read_volatile(ptr) })
-}
-
-/// Adds `delta` to current player cash (clamped to `0..=999_999_999`).
-pub fn add_cash(delta: i32) -> Result<i32, String> {
-    let Some(ptr) = resolve_cash_ptr() else {
-        return Err("Cash pointer not ready yet (enter gameplay first).".into());
-    };
-    // SAFETY: validated aligned i32 pointer inside live player state.
-    unsafe {
-        let cur = std::ptr::read_volatile(ptr);
-        let next = cur.saturating_add(delta).clamp(0, 999_999_999);
-        std::ptr::write_volatile(ptr, next);
-        Ok(next)
-    }
 }

@@ -318,6 +318,20 @@ pub fn run(
     Ok(())
 }
 
+fn only_hashes() -> Option<&'static HashSet<String>> {
+    static ONLY: std::sync::OnceLock<Option<HashSet<String>>> = std::sync::OnceLock::new();
+    ONLY.get_or_init(|| {
+        let raw = std::env::var("LARP_TRANSLATE_ONLY").ok()?;
+        let set: HashSet<String> = raw
+            .split([',', ' ', ';'])
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        (!set.is_empty()).then_some(set)
+    })
+    .as_ref()
+}
+
 fn translate(
     source: &Source,
     path: &Path,
@@ -332,6 +346,16 @@ fn translate(
     // The hash a run's log names the shader by (`hash=` in "first bind",
     // "shader does not translate", "host pipeline refused").
     let hash = blake3::hash(&bytes).to_hex()[..16].to_owned();
+    if let Some(only) = only_hashes() {
+        if !only.contains(hash.as_str()) {
+            return;
+        }
+        if let Some(dir) = std::env::var_os("LARP_TRANSLATE_SAVE") {
+            let dir = PathBuf::from(dir);
+            let _ = std::fs::create_dir_all(&dir);
+            let _ = std::fs::write(dir.join(format!("{hash}.cdxil")), &bytes);
+        }
+    }
     let _zone = larp_tracy::zone!("translate (offline)", "{hash}");
     let example = || format!("{}{} #{hash}", path.display(), source.label());
     t.containers += 1;

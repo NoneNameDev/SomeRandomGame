@@ -47,6 +47,11 @@ pub fn toggle() {
     }
 }
 
+/// Whether the performance overlay panel is currently visible.
+pub fn shown() -> bool {
+    toggles() % 2 == 1
+}
+
 /// Swap chain presents so far, on either path (the title's frames, and
 /// frame generation's own with them).
 static PRESENTS: AtomicU64 = AtomicU64::new(0);
@@ -85,12 +90,53 @@ pub(crate) use sampler::frame;
 
 mod sysinfo {
     use std::sync::OnceLock;
+    use std::time::Instant;
 
     pub(super) struct SystemInfo {
         pub(super) gpu: String,
         pub(super) cpu: String,
         pub(super) total_ram: u64,
+        pub(super) logical_cores: usize,
         pub(super) target_res: Option<String>,
+        pub(super) session_start: Instant,
+    }
+
+    /// Total kernel + user CPU time consumed by this process, in 100-ns ticks.
+    pub(super) fn process_cpu_100ns() -> Option<u64> {
+        use windows_sys::Win32::Foundation::FILETIME;
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+        let mut creation = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let mut exit = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let mut kernel = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let mut user = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        // SAFETY: valid current process pseudo-handle and stack FILETIME pointers.
+        let ok = unsafe { GetProcessTimes(GetCurrentProcess(), &mut creation, &mut exit, &mut kernel, &mut user) };
+        if ok == 0 {
+            return None;
+        }
+        let to_u64 = |ft: FILETIME| (u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime);
+        Some(to_u64(kernel).saturating_add(to_u64(user)))
+    }
+
+    /// Process RAM usage: `(working_set_bytes, private_commit_bytes)`.
+    pub(super) fn process_ram_bytes() -> Option<(u64, u64)> {
+        use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let mut counters: PROCESS_MEMORY_COUNTERS_EX = unsafe { std::mem::zeroed() };
+        counters.cb = size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+        // SAFETY: valid current process pseudo-handle and sized PROCESS_MEMORY_COUNTERS_EX.
+        let ok = unsafe {
+            K32GetProcessMemoryInfo(
+                GetCurrentProcess(),
+                (&mut counters as *mut PROCESS_MEMORY_COUNTERS_EX).cast(),
+                counters.cb,
+            )
+        };
+        if ok != 0 {
+            Some((counters.WorkingSetSize as u64, counters.PrivateUsage as u64))
+        } else {
+            None
+        }
     }
 
     fn clean_spaces(s: &str) -> String {
@@ -199,7 +245,9 @@ mod sysinfo {
                 gpu,
                 cpu: cpu_brand(),
                 total_ram: total_physical_ram(),
+                logical_cores: std::thread::available_parallelism().map_or(1, |n| n.get()).max(1),
                 target_res,
+                session_start: Instant::now(),
             }
         })
     }
@@ -216,7 +264,7 @@ mod sampler {
 
     /// The panel's width in characters. The graph has a bar for each three
     /// pixels of it before scaling ([`GRAPH`] frames).
-    const COLUMNS: u16 = 36;
+    const COLUMNS: u16 = 38;
     const GRAPH: usize = COLUMNS as usize * 4;
     /// How often the panel is made anew.
     const REFRESH: Duration = Duration::from_millis(250);
@@ -244,6 +292,10 @@ mod sampler {
         refreshed: Option<Instant>,
         /// The presents' count at the last refreshes, oldest first.
         presents: VecDeque<(Instant, u64)>,
+        /// Previous `(wall_time, process_cpu_100ns)` for CPU % calculation.
+        cpu_prev: Option<(Instant, u64)>,
+        /// Smoothed process CPU utilization (0..100%).
+        cpu_pct: f32,
     }
 
     static SAMPLER: Mutex<Option<Sampler>> = Mutex::new(None);
@@ -273,6 +325,8 @@ mod sampler {
                 minute_ms: 0.0,
                 refreshed: None,
                 presents: VecDeque::with_capacity(PRESENT_SAMPLES + 1),
+                cpu_prev: sysinfo::process_cpu_100ns().map(|c| (now, c)),
+                cpu_pct: 0.0,
             });
         }
         let s = held.as_mut().expect("made above");
@@ -293,6 +347,17 @@ mod sampler {
             return;
         }
         s.refreshed = Some(now);
+        if let Some(cpu_now) = sysinfo::process_cpu_100ns() {
+            if let Some((prev_t, prev_c)) = s.cpu_prev {
+                let wall_100ns = now.duration_since(prev_t).as_secs_f64() * 1e7;
+                let cores = sysinfo::get().logical_cores as f64;
+                if wall_100ns > 1.0 {
+                    let raw = (cpu_now.saturating_sub(prev_c) as f64 / (wall_100ns * cores) * 100.0).clamp(0.0, 100.0) as f32;
+                    s.cpu_pct = if s.cpu_pct == 0.0 { raw } else { s.cpu_pct * 0.5 + raw * 0.5 };
+                }
+            }
+            s.cpu_prev = Some((now, cpu_now));
+        }
         s.presents.push_back((now, PRESENTS.load(Ordering::Relaxed)));
         if s.presents.len() > PRESENT_SAMPLES {
             s.presents.pop_front();
@@ -360,8 +425,39 @@ mod sampler {
         }
     }
 
-    /// The rate frame generation presents at, in the head.
-    const GENERATED: [u8; 3] = [132, 204, 148];
+    /// Accent palette for the Nikz build HUD.
+    const BRAND_CYAN: [u8; 3] = [104, 204, 255];
+    const GENERATED: [u8; 3] = [116, 232, 152];
+    const LOAD_OK: [u8; 3] = [108, 218, 148];
+    const LOAD_WARN: [u8; 3] = [255, 198, 88];
+    const LOAD_HIGH: [u8; 3] = [255, 106, 122];
+    const RAM_COLOR: [u8; 3] = [132, 178, 255];
+
+    fn load_colour(pct: f32) -> [u8; 3] {
+        if pct >= 85.0 {
+            LOAD_HIGH
+        } else if pct >= 60.0 {
+            LOAD_WARN
+        } else {
+            LOAD_OK
+        }
+    }
+
+    fn pct_meter(pct: f32, colour: [u8; 3]) -> Row {
+        let filled = ((pct.clamp(0.0, 100.0) / 100.0) * f32::from(u16::MAX)) as u16;
+        Row {
+            band: Band::Meter { parts: vec![(filled, colour)], mark: None, thick: 3 },
+            spans: Vec::new(),
+        }
+    }
+
+    fn format_session(d: Duration) -> String {
+        let secs = d.as_secs();
+        let h = secs / 3600;
+        let m = (secs % 3600) / 60;
+        let s = secs % 60;
+        format!("{h:02}:{m:02}:{s:02}")
+    }
 
     /// The free space of the layer's heaps, what is under [`ROW_LEAST`]
     /// together, and the card's memory no pool names.
@@ -431,7 +527,7 @@ mod sampler {
                 }
                 _ => None,
             };
-            // Title bar: "LARP PERF" on left, game output resolution + FG badge on right.
+            // Title bar: "NIKZ BUILD" brand on left, resolution + active FG badge on right.
             let sys = sysinfo::get();
             let res_tag = if let Some(res) = &sys.target_res {
                 res.clone()
@@ -440,7 +536,8 @@ mod sampler {
                 let (out_w, out_h) = ((packed >> 32) as u32, packed as u32);
                 if out_w > 0 && out_h > 0 { format!("{out_w}x{out_h}") } else { String::new() }
             };
-            let fg_tag = if each > 0 { format!("FG {}x", each + 1) } else { String::new() };
+            let fg_name = crate::dlssfg::running().map_or("FG", |g| g.name());
+            let fg_tag = if each > 0 { format!("{fg_name} {}x", each + 1) } else { String::new() };
             let badge = match (!res_tag.is_empty(), !fg_tag.is_empty()) {
                 (true, true) => format!("{res_tag}  {fg_tag}"),
                 (true, false) => res_tag,
@@ -450,12 +547,13 @@ mod sampler {
             let mut rows = vec![Row {
                 band: Band::Title,
                 spans: vec![
-                    span(0, "LARP PERF", Tone::Heading),
-                    right(badge, if each > 0 { Tone::Now } else { Tone::Value }),
+                    span(0, "NIKZ BUILD", Tone::Rgb(BRAND_CYAN)),
+                    right(badge, if each > 0 { Tone::Rgb(GENERATED) } else { Tone::Value }),
                 ],
             }];
 
-            // PC hardware specs (cached once).
+            // Session timer & PC hardware specs.
+            rows.push(line("Session", format_session(sys.session_start.elapsed()), Tone::Rgb(BRAND_CYAN)));
             rows.push(line("GPU", &sys.gpu, Tone::Text));
             rows.push(line("CPU", &sys.cpu, Tone::Text));
             rows.push(rule());
@@ -495,7 +593,7 @@ mod sampler {
                 .times
                 .iter()
                 .map(|&ms| {
-                    let tone = if ms > 1.5 * median { Tone::Fixed } else { Tone::Value };
+                    let tone = if ms > 1.5 * median { Tone::Rgb(LOAD_HIGH) } else { Tone::Rgb(BRAND_CYAN) };
                     ((ms / top * 255.0).clamp(0.0, 255.0) as u8, tone)
                 })
                 .collect();
@@ -510,29 +608,54 @@ mod sampler {
             if slowest.len() >= LOWS_LEAST {
                 rows.push(line("1% low", rate_and_time(low(0.01)), Tone::Value));
                 rows.push(line("0.1% low", rate_and_time(low(0.001)), Tone::Value));
-                let spike_tone = if slowest[0] > 100.0 { Tone::Fixed } else { Tone::Dim };
+                let spike_tone = if slowest[0] > 100.0 { Tone::Rgb(LOAD_HIGH) } else { Tone::Dim };
                 rows.push(line("longest", rate_and_time(slowest[0]), spike_tone));
             } else {
                 for label in ["1% low", "0.1% low", "longest"] {
                     rows.push(line(label, "-", Tone::Dim));
                 }
             }
+
+            // Real-time process CPU & GPU utilization bars.
+            rows.push(rule());
+            let cpu_col = load_colour(self.cpu_pct);
+            rows.push(line("CPU proc", format!("{:.1}%", self.cpu_pct), Tone::Rgb(cpu_col)));
+            rows.push(pct_meter(self.cpu_pct, cpu_col));
             let [busy, copied] = [&BUSY, &COPIED].map(|v| f32::from_bits(v.load(Ordering::Relaxed)));
             if !busy.is_nan() {
-                rows.push(line("GPU load", format!("{busy:.0}%  {copied:.1} MB/f"), Tone::Value));
+                let gpu_col = load_colour(busy);
+                rows.push(line("GPU load", format!("{busy:.0}%  {copied:.1} MB/f"), Tone::Rgb(gpu_col)));
+                rows.push(pct_meter(busy, gpu_col));
             }
 
-            // Memory & VRAM section.
+            // Process RAM & GPU VRAM section.
             rows.push(rule());
-            let ram_used = gb(crate::host::private_resident());
+            let (ws_bytes, commit_bytes) = sysinfo::process_ram_bytes()
+                .unwrap_or_else(|| {
+                    let r = crate::host::private_resident();
+                    (r, r)
+                });
+            let ram_used = gb(ws_bytes);
+            let ram_pct = if sys.total_ram > 0 {
+                (ws_bytes as f64 / sys.total_ram as f64 * 100.0).clamp(0.0, 100.0) as f32
+            } else {
+                0.0
+            };
             let ram_text = if sys.total_ram > 0 {
-                format!("{ram_used:.1} / {:.0} GB", gb(sys.total_ram))
+                format!("{ram_used:.1} / {:.0} GB ({ram_pct:.0}%)", gb(sys.total_ram))
             } else {
                 format!("{ram_used:.1} GB")
             };
-            rows.push(line("RAM", ram_text, Tone::Value));
+            let ram_col = if ram_pct >= 80.0 { LOAD_HIGH } else if ram_pct >= 60.0 { LOAD_WARN } else { RAM_COLOR };
+            rows.push(line("RAM proc", ram_text, Tone::Rgb(ram_col)));
+            if sys.total_ram > 0 {
+                rows.push(pct_meter(ram_pct, ram_col));
+            }
+            if commit_bytes > ws_bytes + (512 << 20) {
+                rows.push(line("RAM commit", format!("{:.1} GB", gb(commit_bytes)), Tone::Dim));
+            }
             if let Some(g) = crate::host::host().and_then(|h| h.video_memory_groups()) {
-                let over = |group: [u64; 4]| if group[1] > group[0] { Tone::Fixed } else { Tone::Value };
+                let over = |group: [u64; 4]| if group[1] > group[0] { Tone::Rgb(LOAD_HIGH) } else { Tone::Value };
                 let target = crate::cardmem::figures().map_or(g[0][0], |f| f.target());
                 rows.push(line("VRAM", format!("{:.1} / {:.1} / {:.1} GB", gb(g[0][1]), gb(target), gb(g[0][0])), over(g[0])));
                 memory(&mut rows, g[0][0], g[0][1]);
@@ -544,9 +667,9 @@ mod sampler {
             // Runtime / Pipelines section.
             rows.push(rule());
             let [made, loaded, making, waiting] = crate::pipeline::host_counts();
-            rows.push(line("pipelines", format!("{}", made + loaded), Tone::Value));
+            rows.push(line("Pipelines", format!("{}", made + loaded), Tone::Value));
             if waiting > 0 {
-                rows.push(line("compiling", format!("{making} now, {} queued", waiting.saturating_sub(making)), Tone::Fixed));
+                rows.push(line("Compiling", format!("{making} now, {} queued", waiting.saturating_sub(making)), Tone::Rgb(LOAD_WARN)));
             }
             Panel { columns: COLUMNS, rows }
         }

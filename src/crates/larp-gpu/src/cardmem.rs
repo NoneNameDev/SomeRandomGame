@@ -180,6 +180,11 @@ pub(crate) fn figures() -> Option<Figures> {
     look().0
 }
 
+/// Current VRAM usage and budget in megabytes `(used_mb, budget_mb)`.
+pub fn vram_mb() -> Option<(u64, u64)> {
+    figures().map(|f| (f.used >> 20, f.budget >> 20))
+}
+
 /// The texture detail the player asked for (`larp_game` `settings.rs`
 /// `Target::TextureDetail`): how many levels below the title's choice every
 /// streamed texture is asked for, 0 to 2. The title's own band choice is
@@ -272,8 +277,12 @@ pub(crate) fn share_pool() -> bool {
 /// The budget under which the alias pool's host copies share memory
 /// ([`share_pool`]): as a Series S, with a host copy each, the layer held
 /// 9.4 to 9.7 GB on the card. (The system's budget is under the card's
-/// size: a card of 10 GB has about 9.)
-const SHARE_UNDER: u64 = 10 << 30;
+/// size: a card of 10 GB has about 9.) 9.5 GiB, not 10: a 12 GB card with
+/// its budget lowered to 10200 MB (`--card-budget`, options.ini) shared, and
+/// sharing showed flickering pictures there that a copy each (LARP_ALIAS_SHARE=0)
+/// did not, at a higher frame rate (seen in game on an RTX 3060 12 GB);
+/// a 10 GB card still shares.
+const SHARE_UNDER: u64 = 9728 << 20;
 
 /// The bytes [`may_place`] allowed since the last look at the system.
 static PLACED_SINCE: AtomicU64 = AtomicU64::new(0);

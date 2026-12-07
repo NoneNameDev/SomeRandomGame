@@ -440,6 +440,33 @@ fn stripped_gone_of(h: u64) -> bool {
     STRIPPED_GONE.contains(&h)
 }
 
+/// `LARP_VEC_LOADS` (off unless set): the programs whose scalar buffer loads through a raw
+/// view (`s_buffer_load_dwordx2..x16`) are read four dwords a load instead of one
+/// (`lower`'s `raw_dwords`): `all`, or their hashes (16 hex digits, comma-separated). An
+/// experiment: on NVIDIA's cards such a load goes through the texture pipe, whose wait made
+/// most of the stalls of the heaviest mesh programs. Keyed per program ([`rules_for`]), so
+/// that a list of a few hashes makes only those translated again.
+pub(super) fn vec_loads(c: &Container) -> bool {
+    vec_loads_of(hash(c))
+}
+
+fn vec_loads_of(h: u64) -> bool {
+    static ASKED: std::sync::OnceLock<Option<(bool, Vec<u64>)>> = std::sync::OnceLock::new();
+    let asked = ASKED.get_or_init(|| {
+        let v = std::env::var("LARP_VEC_LOADS").ok()?;
+        let v = v.trim();
+        if v.is_empty() || v == "0" {
+            return None;
+        }
+        if v.eq_ignore_ascii_case("all") || v == "1" {
+            return Some((true, Vec::new()));
+        }
+        let hashes = v.split(',').filter_map(|h| u64::from_str_radix(h.trim(), 16).ok()).collect();
+        Some((false, hashes))
+    });
+    asked.as_ref().is_some_and(|(all, hashes)| *all || hashes.contains(&h))
+}
+
 /// The hash `c` is known by, as a number (its 16 hex digits).
 pub(super) fn hash(c: &Container) -> u64 {
     let h = blake3::hash(c.raw);
@@ -544,6 +571,11 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     }
     // (tag 7)
     any |= super::sites::feed(h, &mut f);
+    // [`vec_loads`] (`LARP_VEC_LOADS`)
+    if vec_loads_of(h) {
+        f.u64(9);
+        any = true;
+    }
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
 }
 

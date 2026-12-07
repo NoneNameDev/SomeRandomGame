@@ -427,6 +427,12 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
             )
         },
     );
+    // (`LARP_VIEW_SHAPES`) How the ring of per-frame views stands.
+    tracing::info!("views of per-frame memory: {}", crate::descriptor::ring_line());
+    // (`LARP_HEAP_AHEAD`) How the heaps of placed buffers were made.
+    tracing::info!("heaps of placed buffers: {}", crate::heaps::ahead_line());
+    // (`LARP_COPY_SLABS`, `LARP_ONE_MAKER`, `LARP_BUFFER_AHEAD`) Small host copies.
+    tracing::info!("small host copies: {}; {}", crate::copyslab::line(), crate::bufahead::line());
     tracing::info!( // Local change: the memory account in a release log too.
         "the layer's memory on the host device, MB{}: on the card {}: {}; free in the layer's heaps there {} (of it in the \
          streamed textures' heaps {}); in the PC's memory {}: {}; free in the layer's heaps there {}; {}{}{}{}",

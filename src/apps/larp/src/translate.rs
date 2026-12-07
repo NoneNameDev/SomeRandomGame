@@ -318,6 +318,20 @@ pub fn run(
     Ok(())
 }
 
+fn only_hashes() -> Option<&'static HashSet<String>> {
+    static ONLY: std::sync::OnceLock<Option<HashSet<String>>> = std::sync::OnceLock::new();
+    ONLY.get_or_init(|| {
+        let raw = std::env::var("LARP_TRANSLATE_ONLY").ok()?;
+        let set: HashSet<String> = raw
+            .split([',', ' ', ';'])
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        (!set.is_empty()).then_some(set)
+    })
+    .as_ref()
+}
+
 fn translate(
     source: &Source,
     path: &Path,
@@ -332,6 +346,16 @@ fn translate(
     // The hash a run's log names the shader by (`hash=` in "first bind",
     // "shader does not translate", "host pipeline refused").
     let hash = blake3::hash(&bytes).to_hex()[..16].to_owned();
+    if let Some(only) = only_hashes() {
+        if !only.contains(hash.as_str()) {
+            return;
+        }
+        if let Some(dir) = std::env::var_os("LARP_TRANSLATE_SAVE") {
+            let dir = PathBuf::from(dir);
+            let _ = std::fs::create_dir_all(&dir);
+            let _ = std::fs::write(dir.join(format!("{hash}.cdxil")), &bytes);
+        }
+    }
     let _zone = larp_tracy::zone!("translate (offline)", "{hash}");
     let example = || format!("{}{} #{hash}", path.display(), source.label());
     t.containers += 1;
@@ -397,6 +421,30 @@ fn translate_programs(
             }
         }
         t.merge(again);
+    }
+}
+
+/// `LARP_TRANSLATE_SAVE=<dir>`: each translation written there as
+/// `<hash>.<stage>.dxil` (the hash a run's log and `LARP_CARD_TIMES` name
+/// the program by), before any replacement of ours; with
+/// `LARP_TRANSLATE_ONLY=<hash>,...` only those. For reading the code the
+/// card runs for a program, and comparing it between translator changes.
+fn save_translation(hash: &str, stage: HwStage, dxil: &[u8]) {
+    static TARGET: std::sync::OnceLock<Option<(PathBuf, Vec<String>)>> = std::sync::OnceLock::new();
+    let target = TARGET.get_or_init(|| {
+        let dir = PathBuf::from(std::env::var_os("LARP_TRANSLATE_SAVE")?);
+        std::fs::create_dir_all(&dir).ok()?;
+        let only = std::env::var("LARP_TRANSLATE_ONLY")
+            .unwrap_or_default()
+            .split(',')
+            .map(|h| h.trim().to_ascii_lowercase())
+            .filter(|h| !h.is_empty())
+            .collect();
+        Some((dir, only))
+    });
+    let Some((dir, only)) = target else { return };
+    if only.is_empty() || only.iter().any(|h| h == hash) {
+        let _ = std::fs::write(dir.join(format!("{hash}.{stage:?}.dxil")), dxil);
     }
 }
 
@@ -479,6 +527,7 @@ fn translate_program(
                     Ok(mut shader) => {
                         *counter(t, p.stage, 1) += 1;
                         emitted = true;
+                        save_translation(hash, p.stage, &shader.dxil);
                         // Kills whose killed lanes go on with their quad.
                         let [by_quad, on] = emit::live_quads_lowered();
                         if by_quad + on > 0 {

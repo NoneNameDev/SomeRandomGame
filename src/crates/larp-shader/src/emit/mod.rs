@@ -107,6 +107,7 @@ mod counted;
 pub mod host;
 mod lower;
 mod made;
+mod meshexact;
 mod own_bits;
 mod rect;
 mod sampler;
@@ -152,6 +153,26 @@ pub fn loop_limit() -> u32 {
     })
 }
 
+/// `LARP_LOOP_EXIT` (default ON; `=0` disables): a loop whose back edge is a block of its own
+/// (a latch reached from one branch whose other side leaves the loop) meets its iteration limit
+/// in that branch and leaves through the loop's own exit, instead of returning from the program
+/// at the latch. Keeps live ranges and register pressure lower across loops. Part of the
+/// translation ([`crate::SWITCHES`]). Ported from DelusionFix 1.6.0 (cool_fox 6becc5fc2).
+pub fn loop_exit() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_LOOP_EXIT").is_none_or(|v| v != "0"))
+}
+
+/// `LARP_JOIN_EDGES` (default ON; `=0` disables): empty edge blocks are left out of the module
+/// ([`bitcode::Module::skip_empty_edges`]), so that a loop whose exits all lead to one join
+/// has one exit block, as DXC's code has, not one empty block per exit. Exact: no instruction
+/// moves, reduces CFG bloat and I-cache footprint. Part of the translation ([`crate::SWITCHES`]).
+/// Ported from DelusionFix 1.6.0 (cool_fox 1e316adbe).
+pub fn join_edges() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_JOIN_EDGES").is_none_or(|v| v != "0"))
+}
+
 /// Whether a lane stopped by the iteration limit ([`loop_limit`]) says so:
 /// with the `diagnostics` feature and `LARP_LOOP_REPORT` set (not `0`),
 /// the back edge that stops it stores the program's hash and the loop
@@ -193,8 +214,8 @@ pub fn shader_opt() -> u32 {
     *PASSES.get_or_init(|| parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref()))
 }
 
-/// `LARP_SHADER_OPT`'s value; every pass when it is unset or
-/// unreadable.
+/// `LARP_SHADER_OPT`'s value; every pass but the experiments
+/// ([`bitcode::opt::DEFAULT`]) when it is unset or unreadable.
 fn parse_shader_opt(value: Option<&str>) -> u32 {
     let parsed = value
         .map(str::trim)
@@ -202,7 +223,7 @@ fn parse_shader_opt(value: Option<&str>) -> u32 {
             Some(hex) => u32::from_str_radix(hex, 16).ok(),
             None => v.parse().ok(),
         });
-    parsed.map_or(bitcode::opt::ALL, |n| n & bitcode::opt::ALL)
+    parsed.map_or(bitcode::opt::DEFAULT, |n| n & bitcode::opt::ALL)
 }
 
 /// `LARP_SHADER_LOOP_LIMIT`'s value; the default when it is unset,
@@ -514,14 +535,16 @@ pub fn emit(
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
     let _zone = larp_tracy::zone!("shader: emit");
-    ir::with_gone(by_hash::stripped_gone(c), || {
-        ir::with_loops_open(by_hash::loops_open(c), || match emit_forms(c, native, p, st, io, res) {
-            // A descriptor only measured: once more with eight-dword loads taken for 2D
-            // images ([`lower::with_measured_descriptors`]).
-            Err(ShaderError::Unsupported { what, .. }) if what == lower::ONLY_DATA => {
-                lower::with_measured_descriptors(|| emit_forms(c, native, p, st, io, res))
-            }
-            r => r,
+    lower::with_vec_loads(by_hash::vec_loads(c), || {
+        ir::with_gone(by_hash::stripped_gone(c), || {
+            ir::with_loops_open(by_hash::loops_open(c), || match emit_forms(c, native, p, st, io, res) {
+                // A descriptor only measured: once more with eight-dword loads taken for 2D
+                // images ([`lower::with_measured_descriptors`]).
+                Err(ShaderError::Unsupported { what, .. }) if what == lower::ONLY_DATA => {
+                    lower::with_measured_descriptors(|| emit_forms(c, native, p, st, io, res))
+                }
+                r => r,
+            })
         })
     })
 }

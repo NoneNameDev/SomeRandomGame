@@ -139,6 +139,9 @@ fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
 /// that empties goes by the rule for empty heaps, as any other.
 #[track_caller]
 fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
+    if ahead_on() {
+        ahead_start();
+    }
     {
         let mut pools = pools();
         let pool = &mut pools[kind as usize];
@@ -160,31 +163,48 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
                 h.free.insert(at + len, n - len);
             }
             h.free_bytes -= len;
-            return Some((h.heap.clone(), i, at));
+            let got = (h.heap.clone(), i, at);
+            // `LARP_HEAP_AHEAD`: under the kind's line with fewer empty heaps
+            // than its spares, the next heap is made ahead, on the worker.
+            let low = ahead_on() && {
+                CUT[kind as usize].fetch_add(len, Ordering::Relaxed);
+                short_of_room(pool, kind)
+            };
+            drop(pools);
+            if low {
+                ahead_want(kind);
+            }
+            return Some(got);
         }
         if pool.refused {
             return None;
         }
     }
-    let desc = D3D12_HEAP_DESC {
-        SizeInBytes: HEAP,
-        Properties: match kind {
-            Kind::Card => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
-            Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
-            Kind::ReadBack => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
-            Kind::Shared => D3D12_HEAP_PROPERTIES {
-                Type: D3D12_HEAP_TYPE_CUSTOM,
-                CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
-                MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
-                ..Default::default()
-            },
-        },
-        Alignment: 0,
-        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+    // `LARP_HEAP_AHEAD`: one making of a kind's heap at a time. A take short
+    // of room while another thread (or the worker) makes one waits for it and
+    // cuts from it (five storage threads made five upload heaps at once,
+    // 70-342 ms each, in the package's flight).
+    let _making = if ahead_on() {
+        match making_turn(kind) {
+            Some(guard) => Some(guard),
+            None => return take(device, kind, len),
+        }
+    } else {
+        None
     };
+    if ahead_on() {
+        CUT[kind as usize].fetch_add(len, Ordering::Relaxed);
+        note_grown(kind);
+    }
+    let desc = heap_desc(kind);
     let mut heap: Option<ID3D12Heap> = None;
+    let began = std::time::Instant::now();
     // SAFETY: plain creation.
     let made = unsafe { device.CreateHeap(&desc, &mut heap) };
+    if ahead_on() && !AHEAD_WORKER.get() {
+        AHEAD_COUNTS[A_DEMAND].fetch_add(1, Ordering::Relaxed);
+        AHEAD_COUNTS[A_DEMAND_NS].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
     let Some(heap) = made.ok().and(heap) else {
         let mut pools = pools();
         let pool = &mut pools[kind as usize];
@@ -244,7 +264,19 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
             len += n;
         }
         h.free.insert(at, len);
-        let other_empty = || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
+        // Spares kept: one, or (`LARP_HEAP_AHEAD`) two for a kind that grew
+        // twice in a minute ([`spares`]); the upload kind keeps every heap it
+        // made while they hold no more than its bound (upload heaps released
+        // empty and made again in play cost 70-90 ms each against the frame).
+        let keep = if !ahead_on() {
+            1
+        } else if kind == Kind::Upload as usize && held_bytes(pool) <= UPLOAD_BOUND {
+            usize::MAX
+        } else {
+            spares(kind)
+        };
+        let other_empty =
+            || pool.heaps.iter().enumerate().filter(|&(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty)).count() >= keep;
         if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && other_empty() {
             pool.heaps[heap].take()
         } else {
@@ -458,4 +490,308 @@ pub(crate) fn counts() -> [u64; 5] {
         heaps,
         COUNT[3].load(Ordering::Relaxed),
     ]
+}
+
+// ------------------------------------------------------------ heap ahead
+//
+// `LARP_HEAP_AHEAD` (on unless `0`; ported from the public smoothness package
+// of 2026-12-07, GPL-3.0-or-later, its `heaps.rs`, there `HEAP_AHEAD=1`,
+// proven: upload heaps made in play 0). In its flights 35 of the 56 host calls
+// of 20 ms+ were makes of a heap here, 33 of them on the title's storage-read
+// threads (24.9-367 ms each, nearly all off the processor), at the moment a
+// pool ran out of room; a flight that released "empty" heaps made them again
+// 117 times (35 s in all, the longest 1.9 s). Here: when a cut leaves a kind's
+// heaps with less free than its line ([`line`]) and fewer empty heaps than its
+// spares ([`spares`]), the worker `larp-heap-ahead` (below normal priority)
+// makes the next heap and installs it empty, so the take that would have made
+// it finds room; one making of a kind at a time ([`making_turn`]); the upload
+// kind is stocked with [`UPLOAD_STOCK`] heaps at start and keeps its heaps
+// while they hold at most [`UPLOAD_BOUND`]. A card heap is made ahead only
+// while the card's use stays under its target with it
+// (`crate::cardmem::may_grow`); refused, the take makes it on demand as before.
+
+/// Whether heaps are made ahead.
+fn ahead_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_HEAP_AHEAD").map_or(true, |v| {
+            let v = v.trim();
+            !(v == "0" || v.eq_ignore_ascii_case("off"))
+        });
+        tracing::info!(
+            on,
+            "LARP_HEAP_AHEAD: heaps of {} MiB of placed buffers made ahead on a worker when a kind's free room falls under its \
+             line, one making of a kind at a time, {UPLOAD_STOCK} upload heaps stocked at start and kept up to {} MB",
+            HEAP >> 20,
+            UPLOAD_BOUND >> 20
+        );
+        on
+    })
+}
+
+/// The description of a heap of `kind` (all [`HEAP`] long).
+fn heap_desc(kind: Kind) -> D3D12_HEAP_DESC {
+    D3D12_HEAP_DESC {
+        SizeInBytes: HEAP,
+        Properties: match kind {
+            Kind::Card => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
+            Kind::ReadBack => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
+            Kind::Shared => D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_CUSTOM,
+                CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+                MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+                ..Default::default()
+            },
+        },
+        Alignment: 0,
+        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+    }
+}
+
+/// Free bytes of a kind's heaps under which the next is made ahead, at least:
+/// the line is the kind's recent use over [`LEAD_MS`] (its peak rate,
+/// decaying), between this and two heaps.
+const AHEAD_LOW: u64 = 48 << 20;
+/// How far ahead of its use a kind's room is kept (a heap's making took up to
+/// 342 ms under a load's storage burst).
+const LEAD_MS: u64 = 1_000;
+/// A kind that grew twice within this long keeps two empty heaps.
+const GREW_TWICE_MS: u64 = 60_000;
+/// The upload heaps are never released while they hold no more than this.
+const UPLOAD_BOUND: u64 = 1 << 30;
+/// Upload heaps made by the worker at its start, before the world.
+const UPLOAD_STOCK: u64 = 4;
+
+/// Bytes cut per kind since the start, its use rate (bytes a second, the peak
+/// decaying a tenth a look).
+static CUT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static RATE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Per kind: when (ms) its last two heaps were made.
+static GREW: Mutex<[[u64; 2]; 4]> = Mutex::new([[0; 2]; 4]);
+
+fn ms_now() -> u64 {
+    static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    T0.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+}
+
+fn held_bytes(pool: &Pool) -> u64 {
+    pool.heaps.iter().flatten().count() as u64 * HEAP
+}
+
+/// The kind's line ([`AHEAD_LOW`]).
+fn line(kind: Kind) -> u64 {
+    let rate = RATE[kind as usize].load(Ordering::Relaxed);
+    (rate * LEAD_MS / 1000).clamp(AHEAD_LOW, 2 * HEAP)
+}
+
+/// Empty heaps a kind keeps: two if it grew twice in [`GREW_TWICE_MS`] or its
+/// line is past one heap, else one.
+fn spares(kind: usize) -> usize {
+    let [a, b] = GREW.lock().unwrap_or_else(|e| e.into_inner())[kind];
+    let twice = a != 0 && b != 0 && ms_now().saturating_sub(a.min(b)) < GREW_TWICE_MS;
+    if twice || RATE[kind].load(Ordering::Relaxed) * LEAD_MS / 1000 > HEAP { 2 } else { 1 }
+}
+
+/// A heap of `kind` is being made (on demand or ahead): kept for [`spares`].
+fn note_grown(kind: Kind) {
+    let mut g = GREW.lock().unwrap_or_else(|e| e.into_inner());
+    let k = &mut g[kind as usize];
+    *k = [k[1], ms_now().max(1)];
+}
+
+/// Under the lock: whether `pool` of `kind` is short of room ahead.
+fn short_of_room(pool: &Pool, kind: Kind) -> bool {
+    let (free, empty) =
+        pool.heaps.iter().flatten().fold((0u64, 0usize), |(f, e), h| (f + h.free_bytes, e + usize::from(h.empty())));
+    free < line(kind) && empty < spares(kind as usize)
+}
+
+/// One making of a kind's heap at a time.
+static MAKING: Mutex<[bool; 4]> = Mutex::new([false; 4]);
+static MADE_CV: std::sync::Condvar = std::sync::Condvar::new();
+
+/// Held while making a heap of its kind.
+struct MakingGuard(usize);
+impl Drop for MakingGuard {
+    fn drop(&mut self) {
+        if self.0 < 4 {
+            MAKING.lock().unwrap_or_else(|e| e.into_inner())[self.0] = false;
+            MADE_CV.notify_all();
+        }
+    }
+}
+
+/// `Some`: make it (no other making of `kind`; or another still making after
+/// a second: this one makes its own). `None`: another making of `kind` ended
+/// while this waited: take again.
+fn making_turn(kind: Kind) -> Option<MakingGuard> {
+    let k = kind as usize;
+    let mut m = MAKING.lock().unwrap_or_else(|e| e.into_inner());
+    if !m[k] {
+        m[k] = true;
+        return Some(MakingGuard(k));
+    }
+    let began = std::time::Instant::now();
+    while m[k] && began.elapsed() < std::time::Duration::from_secs(1) {
+        m = MADE_CV.wait_timeout(m, std::time::Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner()).0;
+    }
+    AHEAD_COUNTS[A_JOINED].fetch_add(1, Ordering::Relaxed);
+    if m[k] {
+        return Some(MakingGuard(usize::MAX));
+    }
+    None
+}
+
+/// Since the start: heaps made on demand by a take (and their nanoseconds),
+/// made ahead by the worker, refused by the card's target, takes that waited
+/// for another making of their kind.
+static AHEAD_COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+const A_DEMAND: usize = 0;
+const A_DEMAND_NS: usize = 1;
+const A_AHEAD: usize = 2;
+const A_REFUSED: usize = 3;
+const A_JOINED: usize = 4;
+
+thread_local! {
+    static AHEAD_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+static WANT: [std::sync::atomic::AtomicBool; 4] = [const { std::sync::atomic::AtomicBool::new(false) }; 4];
+static WAKE_LOCK: Mutex<bool> = Mutex::new(false);
+static WAKE: std::sync::Condvar = std::sync::Condvar::new();
+
+fn ahead_want(kind: Kind) {
+    if WANT[kind as usize].swap(true, Ordering::Relaxed) {
+        return;
+    }
+    *WAKE_LOCK.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    WAKE.notify_one();
+}
+
+/// The worker, started at the first take (it stocks the upload kind at once).
+fn ahead_start() {
+    static START: std::sync::Once = std::sync::Once::new();
+    START.call_once(|| {
+        if let Err(e) = std::thread::Builder::new().name("larp-heap-ahead".into()).spawn(ahead_worker) {
+            tracing::warn!(error = %e, "LARP_HEAP_AHEAD: no worker thread; heaps are made on demand as before");
+        }
+    });
+}
+
+fn ahead_worker() {
+    AHEAD_WORKER.set(true);
+    // SAFETY: a plain call on our own thread.
+    unsafe {
+        use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+    for _ in 0..UPLOAD_STOCK {
+        let stocked = pools()[Kind::Upload as usize].heaps.iter().flatten().count() as u64;
+        if stocked >= UPLOAD_STOCK || !ahead_make(Kind::Upload, true) {
+            break;
+        }
+    }
+    let mut last = std::time::Instant::now();
+    let mut last_cut = [0u64; 4];
+    loop {
+        {
+            // Woken by a take short of room, else a look every 100 ms.
+            let mut woken = WAKE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            if !*woken {
+                woken = WAKE.wait_timeout(woken, std::time::Duration::from_millis(100)).unwrap_or_else(|e| e.into_inner()).0;
+            }
+            *woken = false;
+        }
+        let dt = last.elapsed().as_secs_f64().max(0.01);
+        last = std::time::Instant::now();
+        for k in 0..4 {
+            let cut = CUT[k].load(Ordering::Relaxed);
+            let now_rate = (cut.saturating_sub(last_cut[k]) as f64 / dt) as u64;
+            last_cut[k] = cut;
+            let r = RATE[k].load(Ordering::Relaxed);
+            RATE[k].store(now_rate.max(r - r / 10), Ordering::Relaxed);
+        }
+        for kind in [Kind::Card, Kind::Upload, Kind::ReadBack, Kind::Shared] {
+            // A kind in use is looked at whether asked or not (its line moves
+            // with its rate); at most two heaps of it a look.
+            let asked = WANT[kind as usize].swap(false, Ordering::Relaxed);
+            if asked || CUT[kind as usize].load(Ordering::Relaxed) != 0 {
+                for _ in 0..2 {
+                    if !ahead_make(kind, false) {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The worker: the next heap of `kind`, if its heaps are still short of room
+/// (or, `stock`, the upload kind at start, within its bound); whether one was
+/// made.
+fn ahead_make(kind: Kind, stock: bool) -> bool {
+    {
+        let pools = pools();
+        let pool = &pools[kind as usize];
+        if pool.refused || (!stock && !short_of_room(pool, kind)) {
+            return false;
+        }
+        if kind == Kind::Upload && held_bytes(pool) + HEAP > UPLOAD_BOUND {
+            return false;
+        }
+    }
+    if kind == Kind::Card && !crate::cardmem::may_grow(HEAP) {
+        AHEAD_COUNTS[A_REFUSED].fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
+    // A take of this kind making one now: that one serves.
+    let _making = {
+        let mut m = MAKING.lock().unwrap_or_else(|e| e.into_inner());
+        if m[kind as usize] {
+            return false;
+        }
+        m[kind as usize] = true;
+        MakingGuard(kind as usize)
+    };
+    note_grown(kind);
+    let Some(host) = crate::host::host() else { return false };
+    let desc = heap_desc(kind);
+    let mut heap: Option<ID3D12Heap> = None;
+    // SAFETY: plain creation.
+    let made = unsafe { host.device.CreateHeap(&desc, &mut heap) };
+    let Some(heap) = made.ok().and(heap) else { return false };
+    AHEAD_COUNTS[A_AHEAD].fetch_add(1, Ordering::Relaxed);
+    crate::made::at("heap of placed buffers", HEAP);
+    crate::hostmem::heap_of_pieces(kind.place(), HEAP);
+    crate::host::name(&heap, || "a heap of placed buffers (made ahead)".into());
+    let mut free = BTreeMap::new();
+    free.insert(0, HEAP);
+    let made = Heap { heap, free, free_bytes: HEAP };
+    let mut pools = pools();
+    let pool = &mut pools[kind as usize];
+    match pool.heaps.iter().position(Option::is_none) {
+        Some(i) => pool.heaps[i] = Some(made),
+        None => pool.heaps.push(Some(made)),
+    }
+    true
+}
+
+/// For a line now and then (`LARP_HEAP_AHEAD`): heaps made on demand by takes
+/// (aim: none in play) and their time, made ahead, refused by the card's
+/// target, takes that waited for another making of their kind.
+pub(crate) fn ahead_line() -> String {
+    if !ahead_on() {
+        return "made ahead: off (LARP_HEAP_AHEAD=0)".to_owned();
+    }
+    let c: Vec<u64> = AHEAD_COUNTS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+    format!(
+        "made on demand by takes {} ({:.1} ms in all), made ahead {}, refused by the card's target {}, takes that waited \
+         for another making {}",
+        c[A_DEMAND],
+        c[A_DEMAND_NS] as f64 / 1e6,
+        c[A_AHEAD],
+        c[A_REFUSED],
+        c[A_JOINED]
+    )
 }

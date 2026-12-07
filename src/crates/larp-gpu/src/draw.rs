@@ -3891,6 +3891,7 @@ impl State {
         list.note_program(|| self.program_text("dispatch"));
         #[cfg(feature = "diagnostics")]
         let recorded = self.record_before(list, true, || format!("dispatch {x}x{y}x{z}"));
+        let prof_start = crate::shader_profile::active().then(std::time::Instant::now);
         match group_base(p) {
             Some((param, dword)) if x > crate::indirect::PART => {
                 // More than the host runs in one dimension: in parts.
@@ -3909,6 +3910,15 @@ impl State {
             }
             // SAFETY: an open list with everything set.
             _ => unsafe { list.list.Dispatch(x, y, z) },
+        }
+        if let Some(t0) = prof_start {
+            let groups = u64::from(x).saturating_mul(u64::from(y)).saturating_mul(u64::from(z));
+            crate::shader_profile::record(
+                crate::shader_profile::Kind::Compute,
+                &p.name,
+                groups,
+                t0.elapsed().as_nanos() as u64,
+            );
         }
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
@@ -4716,8 +4726,19 @@ impl State {
                     let cells = self.cells_before(list);
                     #[cfg(feature = "diagnostics")]
                     let recorded = self.record_before(list, false, || format!("mesh {x}"));
+                    let prof_start = crate::shader_profile::active().then(std::time::Instant::now);
                     // SAFETY: an open list with everything set.
                     unsafe { l6.DispatchMesh(x, 1, 1) };
+                    if let Some(t0) = prof_start {
+                        if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) {
+                            crate::shader_profile::record(
+                                crate::shader_profile::Kind::Mesh,
+                                &p.name,
+                                u64::from(x),
+                                t0.elapsed().as_nanos() as u64,
+                            );
+                        }
+                    }
                     #[cfg(feature = "diagnostics")]
                     crate::passrec::after(list, recorded);
                     #[cfg(feature = "diagnostics")]
@@ -6064,11 +6085,22 @@ impl State {
             #[cfg(feature = "diagnostics")]
             let recorded =
                 self.record_before(list, false, || format!("draw {count}x{instances} from {from} instance {first_instance}"));
+            let prof_start = crate::shader_profile::active().then(std::time::Instant::now);
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
+            if let Some(t0) = prof_start {
+                if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) {
+                    crate::shader_profile::record(
+                        crate::shader_profile::Kind::Draw,
+                        &p.name,
+                        u64::from(count).saturating_mul(u64::from(instances)),
+                        t0.elapsed().as_nanos() as u64,
+                    );
+                }
+            }
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
             #[cfg(feature = "diagnostics")]
@@ -6235,11 +6267,22 @@ impl State {
             let recorded = self.record_before(list, false, || {
                 format!("indexed {indices}x{instances} from {first} base {base} instance {first_instance}")
             });
+            let prof_start = crate::shader_profile::active().then(std::time::Instant::now);
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
+            if let Some(t0) = prof_start {
+                if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) {
+                    crate::shader_profile::record(
+                        crate::shader_profile::Kind::Draw,
+                        &p.name,
+                        u64::from(indices).saturating_mul(u64::from(instances)),
+                        t0.elapsed().as_nanos() as u64,
+                    );
+                }
+            }
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
             #[cfg(feature = "diagnostics")]

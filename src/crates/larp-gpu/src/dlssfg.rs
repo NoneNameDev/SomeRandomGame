@@ -259,6 +259,16 @@ pub fn ask_generator(which: Option<u32>) {
     );
 }
 
+/// Currently requested generated-frame count (0 = off, 1 = 2x, 2 = 3x, 3 = 4x).
+pub fn asked_count() -> u32 {
+    ASKED.load(Relaxed)
+}
+
+/// Currently requested frame generator (0 = auto, 1 = DLSS, 2 = FSR, 3 = MFG).
+pub fn asked_generator() -> u32 {
+    ASKED_GENERATOR.load(Relaxed)
+}
+
 /// For the settings menu: how frame generation stands against what was
 /// asked for, and which generator generates; empty while none is asked for.
 pub fn status() -> String {

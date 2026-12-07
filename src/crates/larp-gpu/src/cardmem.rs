@@ -180,6 +180,11 @@ pub(crate) fn figures() -> Option<Figures> {
     look().0
 }
 
+/// Current VRAM usage and budget in megabytes `(used_mb, budget_mb)`.
+pub fn vram_mb() -> Option<(u64, u64)> {
+    figures().map(|f| (f.used >> 20, f.budget >> 20))
+}
+
 /// The texture detail the player asked for (`larp_game` `settings.rs`
 /// `Target::TextureDetail`): how many levels below the title's choice every
 /// streamed texture is asked for, 0 to 2. The title's own band choice is

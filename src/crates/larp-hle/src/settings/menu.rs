@@ -70,7 +70,7 @@ struct DebugItem {
     badge: &'static str,
 }
 
-const DEBUG_ITEMS: [DebugItem; 7] = [
+const DEBUG_ITEMS: [DebugItem; 14] = [
     DebugItem {
         label: "Classic Weather Fix",
         about: "Patches the weather manager (build 1.0.2.1) to walk all weather types on the game clock instead of staying stuck on one cycle.",
@@ -92,8 +92,33 @@ const DEBUG_ITEMS: [DebugItem; 7] = [
         badge: "live",
     },
     DebugItem {
+        label: "Frame Generation",
+        about: "Instantly cycles frame generation multiplier (off / 2x / 3x / 4x) at the next presented frame.",
+        badge: "live",
+    },
+    DebugItem {
+        label: "Frame Generator",
+        about: "Instantly cycles active frame generation backend (auto / dlss / fsr / mfg).",
+        badge: "live",
+    },
+    DebugItem {
+        label: "Texture Drop (Mip Bias)",
+        about: "Drops streamed textures by 0, 1, or 2 mip levels on the fly to free VRAM and prevent PCIe spillover.",
+        badge: "live",
+    },
+    DebugItem {
         label: "Trim Driver RAM Cache",
         about: "Evicts mapped GPU driver shader-cache files (DXCache / D3DSCache / NV_Cache) from process Working Set RAM.",
+        badge: "action",
+    },
+    DebugItem {
+        label: "Save Pipeline Cache",
+        about: "Flushes all compiled D3D12 pipelines to disk immediately so newly compiled shaders are never lost.",
+        badge: "action",
+    },
+    DebugItem {
+        label: "Profile Shaders (2s)",
+        about: "Captures 2 seconds of live Dispatch/Draw/Mesh shader calls and writes Top-40 CS & GFX report to logs/shader_profile.txt.",
         badge: "action",
     },
     DebugItem {
@@ -102,9 +127,19 @@ const DEBUG_ITEMS: [DebugItem; 7] = [
         badge: "live",
     },
     DebugItem {
-        label: "Process RAM (WS / Commit)",
+        label: "Process RAM (WS/Commit)",
         about: "Current working set and private committed memory of this process. Press Enter to refresh.",
         badge: "info",
+    },
+    DebugItem {
+        label: "VRAM (Used / Budget)",
+        about: "Current GPU video memory usage vs active VRAM budget. Press Enter to refresh.",
+        badge: "info",
+    },
+    DebugItem {
+        label: "Dump Thread Stacks",
+        about: "Writes stack traces of all threads to the log for diagnosing hangs or frametime spikes.",
+        badge: "action",
     },
 ];
 
@@ -300,6 +335,38 @@ fn act_on_debug(s: &mut State, act: u32) {
                 }
             }
             4 => {
+                let next = (larp_gpu::dlssfg::asked_count() + 1) % 4;
+                let actual = larp_gpu::dlssfg::ask(next);
+                let label = match next {
+                    0 => "off",
+                    1 => "2x",
+                    2 => "3x",
+                    _ => "4x",
+                };
+                s.menu.note = Some(format!("Frame Generation -> {label} (active generated frames: {actual})."));
+            }
+            5 => {
+                let next = (larp_gpu::dlssfg::asked_generator() + 1) % 4;
+                larp_gpu::dlssfg::ask_generator(if next == 0 { None } else { Some(next) });
+                let label = match next {
+                    1 => "dlss",
+                    2 => "fsr",
+                    3 => "mfg",
+                    _ => "auto",
+                };
+                s.menu.note = Some(format!("Frame Generator -> {label}."));
+            }
+            6 => {
+                let next = (larp_gpu::cardmem::texture_drop() + 1) % 3;
+                larp_gpu::cardmem::ask_texture_drop(next);
+                let st = larp_gpu::cardmem::texture_drop_status();
+                s.menu.note = Some(if st.is_empty() {
+                    format!("Texture Drop -> -{next} mip level(s).")
+                } else {
+                    format!("Texture Drop -> -{next} ({st})")
+                });
+            }
+            7 => {
                 let (freed, views) = larp_gpu::drivercache::trim_now();
                 s.menu.note = Some(if views == 0 {
                     "No mapped driver shader-cache views found in process memory.".into()
@@ -307,15 +374,33 @@ fn act_on_debug(s: &mut State, act: u32) {
                     format!("Trimmed {views} driver cache views (-{freed} MB RAM working set).")
                 });
             }
-            5 => {
+            8 => {
+                larp_gpu::pipeline::save_pipeline_cache();
+                s.menu.note = Some("Pipeline cache flushed to disk.".into());
+            }
+            9 => {
+                s.menu.note = Some(larp_gpu::shader_profile::start(2));
+            }
+            10 => {
                 larp_gpu::overlay::perf::toggle();
                 let state_str = if larp_gpu::overlay::perf::shown() { "shown" } else { "hidden" };
                 s.menu.note = Some(format!("Performance overlay (F9): {state_str}."));
             }
-            6 => {
+            11 => {
                 if let Some((ws, commit)) = crate::debug::process_ram_mb() {
                     s.menu.note = Some(format!("Process RAM: {ws} MB working set / {commit} MB private commit."));
                 }
+            }
+            12 => {
+                if let Some((used, budget)) = larp_gpu::cardmem::vram_mb() {
+                    s.menu.note = Some(format!("VRAM: {used} MB used / {budget} MB budget."));
+                } else {
+                    s.menu.note = Some("VRAM telemetry not available yet.".into());
+                }
+            }
+            13 => {
+                larp_loader::dump_stacks();
+                s.menu.note = Some("Thread stacks dumped to log.".into());
             }
             _ => {}
         }
@@ -543,6 +628,11 @@ fn show_debug(s: &State, mut rows: Vec<Row>) {
     let weather = crate::debug::read_weather();
     let classic = crate::debug::classic_weather_enabled();
     let ram = crate::debug::process_ram_mb();
+    let vram = larp_gpu::cardmem::vram_mb();
+    let fg_count = larp_gpu::dlssfg::asked_count();
+    let fg_gen = larp_gpu::dlssfg::asked_generator();
+    let tex_drop = larp_gpu::cardmem::texture_drop();
+    let prof_status = larp_gpu::shader_profile::status();
     let perf_on = larp_gpu::overlay::perf::shown();
 
     rows.push(row(
@@ -591,15 +681,48 @@ fn show_debug(s: &State, mut rows: Vec<Row>) {
                 }
                 None => ("n/a".into(), Tone::Fixed),
             },
-            4 => ("[Run Trim]".into(), Tone::Now),
-            5 => (
+            4 => {
+                let txt = match fg_count {
+                    0 => "off",
+                    1 => "2x",
+                    2 => "3x",
+                    _ => "4x",
+                };
+                (txt.into(), if fg_count > 0 { Tone::Now } else { Tone::Value })
+            }
+            5 => {
+                let txt = match fg_gen {
+                    1 => "dlss",
+                    2 => "fsr",
+                    3 => "mfg",
+                    _ => "auto",
+                };
+                (txt.into(), Tone::Value)
+            }
+            6 => {
+                let txt = match tex_drop {
+                    0 => "0 (full)",
+                    1 => "-1 mip",
+                    _ => "-2 mips",
+                };
+                (txt.into(), if tex_drop > 0 { Tone::Later } else { Tone::Value })
+            }
+            7 => ("[Run Trim]".into(), Tone::Now),
+            8 => ("[Save Now]".into(), Tone::Now),
+            9 => (prof_status.clone(), Tone::Now),
+            10 => (
                 if perf_on { "shown".into() } else { "hidden".into() },
                 if perf_on { Tone::Now } else { Tone::Value },
             ),
-            6 => match ram {
+            11 => match ram {
                 Some((ws, commit)) => (format!("{ws} / {commit} MB"), Tone::Value),
                 None => ("n/a".into(), Tone::Dim),
             },
+            12 => match vram {
+                Some((used, budget)) => (format!("{used} / {budget} MB"), Tone::Value),
+                None => ("n/a".into(), Tone::Dim),
+            },
+            13 => ("[Dump]".into(), Tone::Later),
             _ => (String::new(), Tone::Dim),
         };
         let spans = vec![

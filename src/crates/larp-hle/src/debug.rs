@@ -10,6 +10,8 @@
 //! unknown builds are left untouched.
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 /// Weather manager image offsets (build 1.0.2.1).
 const OFF_TYPES_COUNT: usize = 0x0ab4_6530; // u16: number of weather types
@@ -17,6 +19,15 @@ const OFF_STATE_SET: usize = 0x0ab4_6548; // u32: active cycle set
 const OFF_STATE_CYCLE: usize = 0x0ab4_654c; // u32: active cycle
 const OFF_STATE_ENTRY: usize = 0x0ab4_6550; // u32: active entry / type index
 const MAX_CLASSIC_TYPES: u32 = 181;
+
+/// Game clock (`CClock`) global offsets (build 1.0.2.1), verified via
+/// `vmovups ymm1, [rip + disp32]` at `+0x158_128f` targeting `+0x0ab5_cdc0`.
+const OFF_CLOCK_VERIFY: usize = 0x0158_128f;
+const CLOCK_VERIFY_BYTES: [u8; 8] = [0xc5, 0xfc, 0x10, 0x0d, 0x29, 0xbb, 0x5d, 0x09];
+const OFF_CLOCK_BASE: usize = 0x0ab5_cdc0;
+const OFF_CLOCK_HOUR: usize = OFF_CLOCK_BASE + 0x10; // i32 (0..23)
+const OFF_CLOCK_MIN: usize = OFF_CLOCK_BASE + 0x14; // i32 (0..59)
+const OFF_CLOCK_SEC: usize = OFF_CLOCK_BASE + 0x18; // i32 (0..59)
 
 /// Same-length instruction rewrite site for the Classic Weather Fix.
 struct Site {
@@ -64,10 +75,14 @@ struct ImageState {
     base: usize,
     size: usize,
     weather_supported: bool,
+    clock_supported: bool,
     classic_weather: bool,
 }
 
 static IMAGE: Mutex<Option<ImageState>> = Mutex::new(None);
+static FREEZE_TIME: AtomicBool = AtomicBool::new(false);
+static FROZEN_HMS: Mutex<(i32, i32, i32)> = Mutex::new((12, 0, 0));
+static FREEZE_THREAD_STARTED: std::sync::Once = std::sync::Once::new();
 
 fn hex_bytes(hex: &str) -> Vec<u8> {
     (0..hex.len() / 2)
@@ -86,16 +101,19 @@ fn bytes_match(base: usize, size: usize, at: usize, want: &[u8]) -> bool {
 /// Registers the mapped title image for runtime debug controls and applies
 /// `LARP_WEATHER=classic` if requested in the environment.
 pub fn init(base: usize, size: usize) {
-    let supported = size > OFF_STATE_ENTRY + 4
+    let weather_supported = size > OFF_STATE_ENTRY + 4
         && CLASSIC_SITES
             .iter()
             .all(|s| bytes_match(base, size, s.at, &hex_bytes(s.old)));
+    let clock_supported =
+        size > OFF_CLOCK_SEC + 4 && bytes_match(base, size, OFF_CLOCK_VERIFY, &CLOCK_VERIFY_BYTES);
 
     let mut guard = IMAGE.lock().unwrap_or_else(|e| e.into_inner());
     *guard = Some(ImageState {
         base,
         size,
-        weather_supported: supported,
+        weather_supported,
+        clock_supported,
         classic_weather: false,
     });
     drop(guard);
@@ -291,4 +309,98 @@ pub fn process_ram_mb() -> Option<(u64, u64)> {
         (counters.WorkingSetSize as u64) >> 20,
         (counters.PrivateUsage as u64) >> 20,
     ))
+}
+
+/// Whether the game clock (`CClock`) offsets match the loaded title build.
+pub fn clock_supported() -> bool {
+    let guard = IMAGE.lock().unwrap_or_else(|e| e.into_inner());
+    guard.as_ref().is_some_and(|i| i.clock_supported)
+}
+
+/// Reads the live in-game time of day `(hour, minute, second)`.
+pub fn read_clock() -> Option<(i32, i32, i32)> {
+    let guard = IMAGE.lock().unwrap_or_else(|e| e.into_inner());
+    let img = guard.as_ref()?;
+    if !img.clock_supported || img.size <= OFF_CLOCK_SEC + 4 {
+        return None;
+    }
+    // SAFETY: verified CClock offsets inside the mapped title image.
+    unsafe {
+        let h = std::ptr::read_volatile((img.base + OFF_CLOCK_HOUR) as *const i32).clamp(0, 23);
+        let m = std::ptr::read_volatile((img.base + OFF_CLOCK_MIN) as *const i32).clamp(0, 59);
+        let s = std::ptr::read_volatile((img.base + OFF_CLOCK_SEC) as *const i32).clamp(0, 59);
+        Some((h, m, s))
+    }
+}
+
+/// Writes the in-game time of day `(hour, minute, second)`.
+pub fn set_clock_hms(hour: i32, minute: i32, second: i32) -> Result<(i32, i32, i32), String> {
+    let h = hour.rem_euclid(24);
+    let m = minute.rem_euclid(60);
+    let s = second.rem_euclid(60);
+    let guard = IMAGE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(img) = guard.as_ref() else {
+        return Err("No title image registered.".into());
+    };
+    if !img.clock_supported {
+        return Err("Clock controls unavailable on this build.".into());
+    }
+    // SAFETY: aligned i32 writes into verified CClock globals.
+    unsafe {
+        std::ptr::write_volatile((img.base + OFF_CLOCK_HOUR) as *mut i32, h);
+        std::ptr::write_volatile((img.base + OFF_CLOCK_MIN) as *mut i32, m);
+        std::ptr::write_volatile((img.base + OFF_CLOCK_SEC) as *mut i32, s);
+    }
+    *FROZEN_HMS.lock().unwrap_or_else(|e| e.into_inner()) = (h, m, s);
+    Ok((h, m, s))
+}
+
+/// Steps the in-game clock by `delta_minutes` (wrapping across 24 hours).
+pub fn step_clock_minutes(delta_minutes: i32) -> Result<(i32, i32, i32), String> {
+    let (h, m, _s) = read_clock().ok_or_else(|| "Clock controls unavailable on this build.".to_owned())?;
+    let total = (h * 60 + m + delta_minutes).rem_euclid(24 * 60);
+    set_clock_hms(total / 60, total % 60, 0)
+}
+
+/// Whether time-of-day freeze is currently active.
+pub fn freeze_time_enabled() -> bool {
+    FREEZE_TIME.load(Ordering::Relaxed)
+}
+
+/// Toggles time-of-day freeze at the current in-game time.
+pub fn toggle_freeze_time() -> Result<bool, String> {
+    if !clock_supported() {
+        return Err("Clock controls unavailable on this build.".into());
+    }
+    let next = !FREEZE_TIME.load(Ordering::Relaxed);
+    if next {
+        if let Some(hms) = read_clock() {
+            *FROZEN_HMS.lock().unwrap_or_else(|e| e.into_inner()) = hms;
+        }
+        FREEZE_THREAD_STARTED.call_once(|| {
+            let _ = std::thread::Builder::new()
+                .name("larp-clock-freeze".into())
+                .spawn(|| loop {
+                    std::thread::sleep(Duration::from_millis(50));
+                    if !FREEZE_TIME.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    let (h, m, s) = *FROZEN_HMS.lock().unwrap_or_else(|e| e.into_inner());
+                    let base = {
+                        let g = IMAGE.lock().unwrap_or_else(|e| e.into_inner());
+                        g.as_ref().filter(|i| i.clock_supported).map(|i| i.base)
+                    };
+                    if let Some(base) = base {
+                        // SAFETY: aligned i32 writes inside verified CClock globals.
+                        unsafe {
+                            std::ptr::write_volatile((base + OFF_CLOCK_HOUR) as *mut i32, h);
+                            std::ptr::write_volatile((base + OFF_CLOCK_MIN) as *mut i32, m);
+                            std::ptr::write_volatile((base + OFF_CLOCK_SEC) as *mut i32, s);
+                        }
+                    }
+                });
+        });
+    }
+    FREEZE_TIME.store(next, Ordering::Relaxed);
+    Ok(next)
 }

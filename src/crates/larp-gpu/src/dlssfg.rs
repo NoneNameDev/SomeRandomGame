@@ -359,6 +359,12 @@ pub struct Camera {
 }
 
 static CAMERA_SOURCE: OnceLock<fn() -> Option<Camera>> = OnceLock::new();
+static LAST_CAMERA: Mutex<Option<([f32; 3], f32)>> = Mutex::new(None);
+
+/// Last observed camera world position `(x, y, z)` and vertical FOV in degrees.
+pub fn last_camera() -> Option<([f32; 3], f32)> {
+    *LAST_CAMERA.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// Sets what reads the title's camera on the thread that records its
 /// upscaler dispatch. Without one no frame is generated.
@@ -618,7 +624,13 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         depth_inverted: d.depth_inverted,
         vectors_jittered: d.vectors_jittered,
         vectors_at_output: d.vectors_at_output,
-        camera: CAMERA_SOURCE.get().and_then(|read| read()),
+        camera: CAMERA_SOURCE.get().and_then(|read| {
+            let cam = read()?;
+            if let Ok(mut last) = LAST_CAMERA.try_lock() {
+                *last = Some(([cam.matrix[3][0], cam.matrix[3][1], cam.matrix[3][2]], cam.fov_degrees));
+            }
+            Some(cam)
+        }),
     };
     let key = title_list as usize;
     let mut pending = held(&PENDING);

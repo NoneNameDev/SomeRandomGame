@@ -70,7 +70,22 @@ struct DebugItem {
     badge: &'static str,
 }
 
-const DEBUG_ITEMS: [DebugItem; 14] = [
+const DEBUG_ITEMS: [DebugItem; 18] = [
+    DebugItem {
+        label: "Time of Day (HH:MM:SS)",
+        about: "Live in-game clock (build 1.0.2.1). Press Enter to adjust live: Left/Right +/-1 hour, Up/Down +/-15 min.",
+        badge: "live",
+    },
+    DebugItem {
+        label: "Time Preset",
+        about: "Instantly jumps time of day between Dawn (06:00), Noon (12:00), Sunset (18:30), and Night (23:00).",
+        badge: "live",
+    },
+    DebugItem {
+        label: "Freeze Time",
+        about: "Locks the in-game clock at the current time so lighting and sun position never drift.",
+        badge: "live",
+    },
     DebugItem {
         label: "Classic Weather Fix",
         about: "Patches the weather manager (build 1.0.2.1) to walk all weather types on the game clock instead of staying stuck on one cycle.",
@@ -107,6 +122,11 @@ const DEBUG_ITEMS: [DebugItem; 14] = [
         badge: "live",
     },
     DebugItem {
+        label: "Perf Overlay (F9)",
+        about: "Shows or hides the top-left performance and memory telemetry panel.",
+        badge: "live",
+    },
+    DebugItem {
         label: "Trim Driver RAM Cache",
         about: "Evicts mapped GPU driver shader-cache files (DXCache / D3DSCache / NV_Cache) from process Working Set RAM.",
         badge: "action",
@@ -122,9 +142,9 @@ const DEBUG_ITEMS: [DebugItem; 14] = [
         badge: "action",
     },
     DebugItem {
-        label: "Perf Overlay (F9)",
-        about: "Shows or hides the top-left performance and memory telemetry panel.",
-        badge: "live",
+        label: "Camera Pos & FOV",
+        about: "Live world coordinates (X, Y, Z) and vertical FOV from the active viewport camera. Press Enter to refresh.",
+        badge: "info",
     },
     DebugItem {
         label: "Process RAM (WS/Commit)",
@@ -295,9 +315,22 @@ fn act_on_debug(s: &mut State, act: u32) {
         };
         if step != 0 {
             let res = match at {
-                1 => crate::debug::step_weather_entry(step).map(|v| format!("Weather entry -> #{v}")),
-                2 => crate::debug::step_weather_cycle(step.clamp(-1, 1)).map(|v| format!("Weather cycle -> #{v}")),
-                3 => crate::debug::step_weather_set(step.clamp(-1, 1)).map(|v| format!("Weather set -> #{v}")),
+                0 => {
+                    let delta_min = if act & LEFT != 0 {
+                        -60
+                    } else if act & RIGHT != 0 {
+                        60
+                    } else if act & UP != 0 {
+                        -15
+                    } else {
+                        15
+                    };
+                    crate::debug::step_clock_minutes(delta_min)
+                        .map(|(h, m, sec)| format!("Time of Day -> {h:02}:{m:02}:{sec:02}"))
+                }
+                4 => crate::debug::step_weather_entry(step).map(|v| format!("Weather entry -> #{v}")),
+                5 => crate::debug::step_weather_cycle(step.clamp(-1, 1)).map(|v| format!("Weather cycle -> #{v}")),
+                6 => crate::debug::step_weather_set(step.clamp(-1, 1)).map(|v| format!("Weather set -> #{v}")),
                 _ => Ok(String::new()),
             };
             s.menu.note = Some(match res {
@@ -319,22 +352,55 @@ fn act_on_debug(s: &mut State, act: u32) {
         s.menu.page = (DEBUG_PAGE + 1) % TAB_COUNT;
     } else if act & BACK != 0 {
         close(s);
+        return;
     } else if act & CONFIRM != 0 {
         match at {
             0 => {
+                if crate::debug::clock_supported() {
+                    s.menu.edit = Some(0);
+                } else {
+                    s.menu.note = Some("Clock controls unavailable: title bytes do not match build 1.0.2.1.".into());
+                }
+            }
+            1 => {
+                let presets: [(&str, i32, i32); 4] = [
+                    ("Dawn", 6, 0),
+                    ("Noon", 12, 0),
+                    ("Sunset", 18, 30),
+                    ("Night", 23, 0),
+                ];
+                let cur_h = crate::debug::read_clock().map_or(0, |(h, _, _)| h);
+                let next = presets
+                    .iter()
+                    .position(|&(_, h, _)| h > cur_h)
+                    .unwrap_or(0);
+                let (name, h, m) = presets[next];
+                s.menu.note = Some(match crate::debug::set_clock_hms(h, m, 0) {
+                    Ok((hh, mm, ss)) => format!("Time Preset -> {name} ({hh:02}:{mm:02}:{ss:02})."),
+                    Err(e) => e,
+                });
+            }
+            2 => {
+                s.menu.note = Some(match crate::debug::toggle_freeze_time() {
+                    Ok(true) => "Freeze Time enabled.".into(),
+                    Ok(false) => "Freeze Time disabled.".into(),
+                    Err(e) => e,
+                });
+            }
+            3 => {
                 let target = !crate::debug::classic_weather_enabled();
                 s.menu.note = Some(match crate::debug::set_classic_weather(target) {
                     Ok(msg) | Err(msg) => msg,
                 });
             }
-            1 | 2 | 3 => {
+            4 | 5 | 6 => {
                 if crate::debug::weather_supported() {
                     s.menu.edit = Some(0);
                 } else {
                     s.menu.note = Some("Weather controls unavailable: title bytes do not match build 1.0.2.1.".into());
                 }
             }
-            4 => {
+            7 => {
                 let next = (larp_gpu::dlssfg::asked_count() + 1) % 4;
                 let actual = larp_gpu::dlssfg::ask(next);
                 let label = match next {
@@ -345,7 +411,7 @@ fn act_on_debug(s: &mut State, act: u32) {
                 };
                 s.menu.note = Some(format!("Frame Generation -> {label} (active generated frames: {actual})."));
             }
-            5 => {
+            8 => {
                 let next = (larp_gpu::dlssfg::asked_generator() + 1) % 4;
                 larp_gpu::dlssfg::ask_generator(if next == 0 { None } else { Some(next) });
                 let label = match next {
@@ -356,7 +422,7 @@ fn act_on_debug(s: &mut State, act: u32) {
                 };
                 s.menu.note = Some(format!("Frame Generator -> {label}."));
             }
-            6 => {
+            9 => {
                 let next = (larp_gpu::cardmem::texture_drop() + 1) % 3;
                 larp_gpu::cardmem::ask_texture_drop(next);
                 let st = larp_gpu::cardmem::texture_drop_status();
@@ -366,7 +432,12 @@ fn act_on_debug(s: &mut State, act: u32) {
                     format!("Texture Drop -> -{next} ({st})")
                 });
             }
-            7 => {
+            10 => {
+                larp_gpu::overlay::perf::toggle();
+                let state_str = if larp_gpu::overlay::perf::shown() { "shown" } else { "hidden" };
+                s.menu.note = Some(format!("Performance overlay (F9): {state_str}."));
+            }
+            11 => {
                 let (freed, views) = larp_gpu::drivercache::trim_now();
                 s.menu.note = Some(if views == 0 {
                     "No mapped driver shader-cache views found in process memory.".into()
@@ -374,36 +445,45 @@ fn act_on_debug(s: &mut State, act: u32) {
                     format!("Trimmed {views} driver cache views (-{freed} MB RAM working set).")
                 });
             }
-            8 => {
+            12 => {
                 larp_gpu::pipeline::save_pipeline_cache();
                 s.menu.note = Some("Pipeline cache flushed to disk.".into());
             }
-            9 => {
+            13 => {
                 s.menu.note = Some(larp_gpu::shader_profile::start(2));
             }
-            10 => {
-                larp_gpu::overlay::perf::toggle();
-                let state_str = if larp_gpu::overlay::perf::shown() { "shown" } else { "hidden" };
-                s.menu.note = Some(format!("Performance overlay (F9): {state_str}."));
+            14 => {
+                if let Some(([x, y, z], fov)) = larp_gpu::dlssfg::last_camera() {
+                    s.menu.note = Some(format!("Camera: X={x:.1} Y={y:.1} Z={z:.1} | FOV={fov:.1} deg"));
+                } else {
+                    s.menu.note = Some("Camera position not captured yet (requires upscaler dispatch).".into());
+                }
             }
-            11 => {
+            15 => {
                 if let Some((ws, commit)) = crate::debug::process_ram_mb() {
                     s.menu.note = Some(format!("Process RAM: {ws} MB working set / {commit} MB private commit."));
                 }
             }
-            12 => {
+            16 => {
                 if let Some((used, budget)) = larp_gpu::cardmem::vram_mb() {
                     s.menu.note = Some(format!("VRAM: {used} MB used / {budget} MB budget."));
                 } else {
                     s.menu.note = Some("VRAM telemetry not available yet.".into());
                 }
             }
-            13 => {
+            17 => {
                 larp_loader::dump_stacks();
                 s.menu.note = Some("Thread stacks dumped to log.".into());
             }
             _ => {}
         }
+    }
+    let at = s.menu.cursor[DEBUG_PAGE];
+    let top = &mut s.menu.top[DEBUG_PAGE];
+    if at < *top {
+        *top = at;
+    } else if at >= *top + VISIBLE {
+        *top = at + 1 - VISIBLE;
     }
 }
 
@@ -625,10 +705,14 @@ fn show(s: &State) {
 
 fn show_debug(s: &State, mut rows: Vec<Row>) {
     let at = s.menu.cursor[DEBUG_PAGE].min(DEBUG_ITEMS.len() - 1);
+    let top = s.menu.top[DEBUG_PAGE];
+    let clock = crate::debug::read_clock();
+    let freeze = crate::debug::freeze_time_enabled();
     let weather = crate::debug::read_weather();
     let classic = crate::debug::classic_weather_enabled();
     let ram = crate::debug::process_ram_mb();
     let vram = larp_gpu::cardmem::vram_mb();
+    let cam = larp_gpu::dlssfg::last_camera();
     let fg_count = larp_gpu::dlssfg::asked_count();
     let fg_gen = larp_gpu::dlssfg::asked_generator();
     let tex_drop = larp_gpu::cardmem::texture_drop();
@@ -638,50 +722,72 @@ fn show_debug(s: &State, mut rows: Vec<Row>) {
     rows.push(row(
         Band::Plain,
         vec![
-            span(1, "Live runtime tools, weather controls, and memory actions.", Tone::Dim),
+            span(1, "Time, weather, FG, memory, camera, and shader profiler.", Tone::Dim),
             span(WHEN_AT + 6, format!("{}/{}", at + 1, DEBUG_ITEMS.len()), Tone::Dim),
         ],
     ));
     rows.push(rule());
 
     for slot in 0..VISIBLE {
-        let Some(item) = DEBUG_ITEMS.get(slot) else {
+        let idx = top + slot;
+        let Some(item) = DEBUG_ITEMS.get(idx) else {
             rows.push(row(Band::Plain, Vec::new()));
             continue;
         };
-        let selected = slot == at;
+        let selected = idx == at;
         let editing = selected && s.menu.edit.is_some();
         let label_tone = if selected { Tone::Heading } else { Tone::Text };
-        let (val_text, val_tone) = match slot {
-            0 => {
+        let (val_text, val_tone) = match idx {
+            0 => match clock {
+                Some((h, m, sec)) => {
+                    let t = format!("{h:02}:{m:02}:{sec:02}");
+                    (if editing { format!("< {t} >") } else { t }, Tone::Now)
+                }
+                None => ("n/a".into(), Tone::Fixed),
+            },
+            1 => {
+                if clock.is_some() {
+                    ("[Next Preset]".into(), Tone::Value)
+                } else {
+                    ("n/a".into(), Tone::Fixed)
+                }
+            }
+            2 => {
+                if clock.is_some() {
+                    (if freeze { "on".into() } else { "off".into() }, if freeze { Tone::Now } else { Tone::Value })
+                } else {
+                    ("n/a".into(), Tone::Fixed)
+                }
+            }
+            3 => {
                 if weather.is_some() {
                     (if classic { "on".into() } else { "off".into() }, if classic { Tone::Now } else { Tone::Value })
                 } else {
                     ("n/a".into(), Tone::Fixed)
                 }
             }
-            1 => match weather {
+            4 => match weather {
                 Some(w) => {
                     let s_val = format!("#{} / {}", w.entry, w.types_count);
                     (if editing { format!("< {s_val} >") } else { s_val }, Tone::Value)
                 }
                 None => ("n/a".into(), Tone::Fixed),
             },
-            2 => match weather {
+            5 => match weather {
                 Some(w) => {
                     let s_val = format!("#{}", w.cycle);
                     (if editing { format!("< {s_val} >") } else { s_val }, Tone::Value)
                 }
                 None => ("n/a".into(), Tone::Fixed),
             },
-            3 => match weather {
+            6 => match weather {
                 Some(w) => {
                     let s_val = format!("#{}", w.set);
                     (if editing { format!("< {s_val} >") } else { s_val }, Tone::Value)
                 }
                 None => ("n/a".into(), Tone::Fixed),
             },
-            4 => {
+            7 => {
                 let txt = match fg_count {
                     0 => "off",
                     1 => "2x",
@@ -690,7 +796,7 @@ fn show_debug(s: &State, mut rows: Vec<Row>) {
                 };
                 (txt.into(), if fg_count > 0 { Tone::Now } else { Tone::Value })
             }
-            5 => {
+            8 => {
                 let txt = match fg_gen {
                     1 => "dlss",
                     2 => "fsr",
@@ -699,7 +805,7 @@ fn show_debug(s: &State, mut rows: Vec<Row>) {
                 };
                 (txt.into(), Tone::Value)
             }
-            6 => {
+            9 => {
                 let txt = match tex_drop {
                     0 => "0 (full)",
                     1 => "-1 mip",
@@ -707,22 +813,26 @@ fn show_debug(s: &State, mut rows: Vec<Row>) {
                 };
                 (txt.into(), if tex_drop > 0 { Tone::Later } else { Tone::Value })
             }
-            7 => ("[Run Trim]".into(), Tone::Now),
-            8 => ("[Save Now]".into(), Tone::Now),
-            9 => (prof_status.clone(), Tone::Now),
             10 => (
                 if perf_on { "shown".into() } else { "hidden".into() },
                 if perf_on { Tone::Now } else { Tone::Value },
             ),
-            11 => match ram {
+            11 => ("[Run Trim]".into(), Tone::Now),
+            12 => ("[Save Now]".into(), Tone::Now),
+            13 => (prof_status.clone(), Tone::Now),
+            14 => match cam {
+                Some(([x, y, z], fov)) => (format!("{x:.0},{y:.0},{z:.0} ({fov:.0}d)"), Tone::Value),
+                None => ("n/a".into(), Tone::Dim),
+            },
+            15 => match ram {
                 Some((ws, commit)) => (format!("{ws} / {commit} MB"), Tone::Value),
                 None => ("n/a".into(), Tone::Dim),
             },
-            12 => match vram {
+            16 => match vram {
                 Some((used, budget)) => (format!("{used} / {budget} MB"), Tone::Value),
                 None => ("n/a".into(), Tone::Dim),
             },
-            13 => ("[Dump]".into(), Tone::Later),
+            17 => ("[Dump]".into(), Tone::Later),
             _ => (String::new(), Tone::Dim),
         };
         let spans = vec![

@@ -87,7 +87,7 @@ In accordance with **Section 5 of the GNU General Public License v3.0**:
 | `stream_budget` / `card_budget` / `kept_max_mb` | `6000` / `10200` / `2560` | Keeps VRAM within 12 GB without missing textures |
 | `dsp_convolution` | `on` | Phone calls and reverb (off mutes the other side of a call) |
 | `cpu_tweaks` | `on` | Processor work cut ported from [bandaid](https://github.com/dsvk/bandaid): libopus, libdeflate, BCPack on AVX2, no duplicate fixed-function state, QoS / no priority boosts, no background shader work |
-| `frame_tweaks` | `on` | The frame's own work cut, from bandaid: heap buffer-view pass made ahead of the frame (`LARP_HEAP_AHEAD_PASS`) without re-looking at its own slots (`LARP_HEAP_LOOKS=lean`), fed-heap bytes copied with its lock let go (`LARP_FEED_COPY=unlocked`) |
+| `frame_tweaks` | `on` | The frame's own work cut, from bandaid: heap buffer-view pass made ahead of the frame (`LARP_HEAP_AHEAD_PASS`) without re-looking at its own slots (`LARP_HEAP_LOOKS=lean`), fed-heap bytes copied with its lock let go (`LARP_FEED_COPY=unlocked`), copy-queue runs by sorting (`LARP_COPY_FAST`) |
 | `inplace` | `on` | Fed-heap write-backs copied by the card from the game's memory where it lies, no CPU copy (`LARP_INPLACE`, from bandaid) |
 | `ccd` | `off` | Game threads and the layer's frame threads on one CPU chiplet / L3 (`LARP_CORES=ccd`); try it on multi-CCD Ryzen |
 | `ds_triggers` / `ds_lightbar` | `on` / `default` | DualSense adaptive triggers and lightbar from the game's own pad effects |

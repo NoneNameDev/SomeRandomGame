@@ -270,6 +270,240 @@ impl Spans {
 /// out (those hold later bytes); a copy that writes a byte an earlier copy
 /// of the run writes begins the next run, which the queue runs after it.
 fn copy_runs(copies: &[(usize, u64, u64)]) -> Vec<Vec<usize>> {
+    if copy_fast() {
+        return copy_runs_core(copies.len(), |i| copies[i]);
+    }
+    copy_runs_plain(copies)
+}
+
+/// `LARP_COPY_FAST=1` (after bandaid; off unless set): the copy queue's runs ([`copy_runs`]) worked out
+/// by sorting and clustering ([`copy_runs_core`], talfour's, larp-homie 7d96eac, via bandaid: the same runs,
+/// fuzz-tested against the plain way) instead of a map of spans per copy: thousands of copies a frame
+/// since the fed heap's write-backs are copied in place (`crate::inplace`), each its own copy.
+fn copy_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_COPY_FAST").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("copy queue: runs worked out by sorting and clustering (LARP_COPY_FAST=1)");
+        }
+        on
+    })
+}
+
+/// A buffer's spans of the run being made, with the run they belong to ([`copy_runs_core`]): a span
+/// map of an earlier run is cleared when first met again, not at every new run.
+#[derive(Default)]
+struct GenSpans {
+    gen_id: u32,
+    spans: Spans,
+}
+
+/// The most bytes [`copy_runs_core`]'s map by buffer keeps between calls.
+const COPY_RUNS_KEEP: usize = 1 << 20;
+
+/// [`copy_runs`] by sorting and clustering (`LARP_COPY_FAST=1`): copies sorted by (buffer, offset) fall
+/// into groups whose bytes overlap; a copy alone in its group can neither be covered nor begin a run, and
+/// only grouped copies go through the spans. `get(i)`: the buffer the copy writes, the offset there, bytes.
+/// The same runs as the plain way (`copy_runs_tests`).
+fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec<usize>> {
+    if n == 0 {
+        return Vec::new();
+    }
+    if n == 1 {
+        return vec![vec![0]];
+    }
+    type Scratch = (Vec<(usize, u64, u64, u32)>, Vec<u8>, Spans, FastMap<usize, GenSpans>, Vec<u64>, u32);
+    thread_local! {
+        static COPY_RUNS_SCRATCH: std::cell::RefCell<Scratch> =
+            std::cell::RefCell::new((Vec::new(), Vec::new(), Spans::default(), FastMap::default(), Vec::new(), 0));
+    }
+    COPY_RUNS_SCRATCH.with(|cell| {
+        let (items, state, cluster_spans, run_map, scratch, gen_ctr) = &mut *cell.borrow_mut();
+        items.clear();
+        items.reserve(n);
+        let mut any_zero = false;
+        for i in 0..n {
+            let (to, at, len) = get(i);
+            if len == 0 {
+                any_zero = true;
+            }
+            items.push((to, at, at.saturating_add(len), i as u32));
+        }
+        // Sorted by (buffer, start): copies that overlap on a buffer are next to one another.
+        items.sort_unstable_by_key(|&(to, at, _, _)| (to, at));
+        // 0 dropped (later copies hold all its bytes), 1 kept and alone, 2 kept in a group.
+        state.clear();
+        state.resize(n, 1);
+        let mut any_clustered = false;
+        let mut kept_count = n;
+        let mut start = 0usize;
+        while start < n {
+            let to = items[start].0;
+            let mut max_end = items[start].2;
+            let mut end = start + 1;
+            while end < n && items[end].0 == to {
+                let cur_at = items[end].1;
+                if cur_at < max_end || (any_zero && cur_at <= max_end) {
+                    if items[end].2 > max_end {
+                        max_end = items[end].2;
+                    }
+                    end += 1;
+                } else {
+                    break;
+                }
+            }
+            let clen = end - start;
+            if clen == 1 {
+                // Alone: neither covered by nor meeting another copy.
+            } else if clen == 2 && !any_zero {
+                let mut a = items[start];
+                let mut b = items[start + 1];
+                if a.3 > b.3 {
+                    std::mem::swap(&mut a, &mut b);
+                }
+                // `a` was taken before `b`.
+                if b.1 <= a.1 && b.2 >= a.2 {
+                    state[a.3 as usize] = 0;
+                    kept_count -= 1;
+                } else {
+                    state[a.3 as usize] = 2;
+                    state[b.3 as usize] = 2;
+                    any_clustered = true;
+                }
+            } else {
+                let cluster = &mut items[start..end];
+                cluster.sort_unstable_by(|a, b| b.3.cmp(&a.3));
+                cluster_spans.0.clear();
+                let mut survivors = 0usize;
+                let mut last_survivor = 0usize;
+                for &(_, at, end_at, idx) in cluster.iter() {
+                    if !cluster_spans.covers(at, end_at) {
+                        cluster_spans.add(at, end_at, scratch);
+                        survivors += 1;
+                        last_survivor = idx as usize;
+                    } else {
+                        state[idx as usize] = 0;
+                        kept_count -= 1;
+                    }
+                }
+                if survivors >= 2 {
+                    for &(_, _, _, idx) in cluster.iter() {
+                        if state[idx as usize] != 0 {
+                            state[idx as usize] = 2;
+                        }
+                    }
+                    any_clustered = true;
+                } else if survivors == 1 {
+                    state[last_survivor] = 1;
+                }
+            }
+            start = end;
+        }
+        if kept_count == 0 {
+            return Vec::new();
+        }
+        if !any_clustered {
+            let only: Vec<usize> = state.iter().enumerate().filter(|&(_, &st)| st != 0).map(|(i, _)| i).collect();
+            return vec![only];
+        }
+        // Only grouped copies touch the run's spans; generations spare clearing the map at each new run.
+        *gen_ctr = gen_ctr.wrapping_add(1);
+        if *gen_ctr == 0 {
+            run_map.clear();
+            *gen_ctr = 1;
+        }
+        let mut cur_gen = *gen_ctr;
+        let mut runs: Vec<Vec<usize>> = Vec::new();
+        for (i, &st) in state.iter().enumerate() {
+            if st == 0 {
+                continue;
+            }
+            if st == 1 {
+                if runs.is_empty() {
+                    runs.push(Vec::new());
+                }
+                if let Some(last) = runs.last_mut() {
+                    last.push(i);
+                }
+                continue;
+            }
+            let (to, at, len) = get(i);
+            let end_at = at + len;
+            let conflict =
+                runs.is_empty() || run_map.get(&to).is_some_and(|g| g.gen_id == cur_gen && g.spans.meets(at, end_at));
+            if conflict {
+                runs.push(Vec::new());
+                *gen_ctr = gen_ctr.wrapping_add(1);
+                if *gen_ctr == 0 {
+                    run_map.clear();
+                    *gen_ctr = 1;
+                }
+                cur_gen = *gen_ctr;
+            }
+            let entry = run_map.entry(to).or_default();
+            if entry.gen_id != cur_gen {
+                entry.spans.0.clear();
+                entry.gen_id = cur_gen;
+            }
+            entry.spans.add(at, end_at, scratch);
+            if let Some(last) = runs.last_mut() {
+                last.push(i);
+            }
+        }
+        if run_map.capacity().saturating_mul(std::mem::size_of::<(usize, GenSpans)>()) > COPY_RUNS_KEEP {
+            run_map.clear();
+            run_map.shrink_to_fit();
+        }
+        runs
+    })
+}
+
+#[cfg(test)]
+mod copy_runs_tests {
+    // talfour's fuzz test (larp-homie 7d96eac, via bandaid): the sorted way against the plain one.
+    use super::*;
+
+    #[test]
+    fn copy_runs_matches_plain_fuzz() {
+        let mut seed: u64 = 0x1234_5678_9ABC_DEF0;
+        let mut next = || -> u64 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let fixed: Vec<Vec<(usize, u64, u64)>> = vec![
+            vec![],
+            vec![(1, 0, 16)],
+            vec![(1, 0, 20), (1, 0, 10), (1, 10, 10)],
+            vec![(1, 5, 10), (1, 0, 10), (1, 10, 10)],
+            vec![(1, 0, 10), (1, 10, 10), (1, 5, 10)],
+            vec![(1, 5, 0), (1, 0, 5), (1, 5, 10)],
+            vec![(1, 0, 5), (1, 5, 0), (1, 5, 10)],
+            vec![(1, 0, 10), (2, 0, 10), (1, 0, 10), (3, 0, 10)],
+        ];
+        for case in &fixed {
+            assert_eq!(copy_runs_core(case.len(), |i| case[i]), copy_runs_plain(case), "fixed case failed: {case:?}");
+        }
+        for _ in 0..5000 {
+            let n = (next() % 40) as usize;
+            let bufs = 1 + (next() % 5) as usize;
+            let max_off = 1 + (next() % 64);
+            let mut case = Vec::with_capacity(n);
+            for _ in 0..n {
+                let to = 1 + (next() as usize % bufs);
+                let at = next() % max_off;
+                let len = if next() % 20 == 0 { 0 } else { 1 + (next() % 16) };
+                case.push((to, at, len));
+            }
+            assert_eq!(copy_runs_core(case.len(), |i| case[i]), copy_runs_plain(&case), "fuzz case failed: {case:?}");
+        }
+    }
+}
+
+/// [`copy_runs`] the plain way.
+fn copy_runs_plain(copies: &[(usize, u64, u64)]) -> Vec<Vec<usize>> {
     let mut scratch: Vec<u64> = Vec::new();
     let mut later: FastMap<usize, Spans> = FastMap::default();
     let mut kept = vec![false; copies.len()];

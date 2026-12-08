@@ -67,11 +67,12 @@ if ($opt['cpu_tweaks'] -eq 'on') {
 }
 # The frame's own work cut (ported from bandaid): the pass over the view heap's buffer views made ahead of the
 # frame on a thread of its own and without looking again at the slots it made, and the fed heap's bytes copied
-# with its lock let go.
+# with its lock let go, and the copy queue's runs worked out by sorting.
 if ($opt['frame_tweaks'] -eq 'on') {
     $env:LARP_HEAP_AHEAD_PASS = '1'
     $env:LARP_HEAP_LOOKS = 'lean'
     $env:LARP_FEED_COPY = 'unlocked'
+    $env:LARP_COPY_FAST = '1'
 }
 # The fed heap's cache write-backs and transient releases copied by the card from the game's memory where it lies.
 if ($opt['inplace'] -eq 'on') { $env:LARP_INPLACE = '1' }

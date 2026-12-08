@@ -2406,6 +2406,8 @@ impl State {
         self.targets.clear();
         let mut rtvs = std::mem::take(&mut self.scratch.rtvs);
         rtvs.clear();
+        let watch_gbuffer = crate::gbuffer::watching();
+        let mut gbuffer = ([0u32; 9], [0usize; 8]);
         for record in &self.target_views {
             let Some(texture) = crate::resource::host_resource(record.resource) else {
                 // A typed null view (or a target without a host copy) still
@@ -2425,6 +2427,18 @@ impl State {
             self.targets.push(record.resource as usize);
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
+            if watch_gbuffer && let Some(slot) = gbuffer.0.get_mut(rtvs.len()) {
+                *slot = record
+                    .desc()
+                    .map(|d| d.Format)
+                    .filter(|f| f.0 != 0)
+                    .unwrap_or_else(|| {
+                        // SAFETY: a live texture.
+                        unsafe { texture.GetDesc() }.Format
+                    })
+                    .0 as u32;
+                gbuffer.1[rtvs.len()] = record.resource as usize;
+            }
             rtvs.push(host.rtv(rtvs.len() as u32, Some(texture), record.desc().as_ref()));
         }
         self.depth = 0;
@@ -2437,6 +2451,10 @@ impl State {
             crate::capture::note_target(record.resource);
             Some(host.dsv(texture, record.depth_desc().as_ref()))
         });
+        if watch_gbuffer {
+            gbuffer.0[8] = u32::from(self.depth != 0);
+            crate::gbuffer::targets_bound(&gbuffer.0, &gbuffer.1);
+        }
         self.targets_key = self.targets.iter().fold(self.depth as u64, |key, &t| key.rotate_left(17) ^ t as u64) << 2 | 2;
         // SAFETY: an open list; the views were just made.
         unsafe {
@@ -6045,6 +6063,22 @@ impl State {
         out
     }
 
+    fn before_shown_target(&self, list: &HostList, triangle: bool) {
+        if self.depth != 0 {
+            return;
+        }
+        let &[target] = self.targets.as_slice() else {
+            return;
+        };
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            return;
+        };
+        if p.compute || p.mesh {
+            return;
+        }
+        crate::hudless::before_target_draw(list, target as This, p, triangle, &self.scissors);
+    }
+
     pub(crate) fn draw(
         &mut self,
         list: &HostList,
@@ -6058,6 +6092,9 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
+        if crate::hudless::wanted() {
+            self.before_shown_target(list, vertices == 3 && instances == 1);
+        }
         let ready = self.prepare(list, false);
         // A pipeline with the rectangle geometry stage draws the title's
         // vertices as they are; any other gets its rectangles expanded.

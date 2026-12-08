@@ -1582,6 +1582,11 @@ fn create() -> windows::core::Result<Host> {
             }
         }
         let mut device: Option<ID3D12Device> = None;
+        // Before the host device is made: NVIDIA Streamline (Skodar or slfg).
+        crate::skodar::init();
+        if crate::slfg::backend_streamline() {
+            crate::slfg::init();
+        }
         D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
         let device = device.ok_or_else(windows::core::Error::empty)?;
         // Prime NVIDIA static sampler table in deterministic order before any root signature is made.
@@ -1593,12 +1598,6 @@ fn create() -> windows::core::Result<Host> {
         #[cfg(feature = "aftermath")]
         crate::aftermath::initialize(&device);
         enhanced_barriers(&device)?;
-        // The runtime's background work (the driver compiling shaders again
-        // on the "D3D Background Thread"s, for minutes after pipelines were
-        // made or loaded) is left as it is: while those threads ran, the
-        // same shot took 1,000-1,200 ms a frame, and 830-950 ms from the
-        // moment they stopped (one run), but whether
-        // the card is slower with the shaders it then keeps is not known.
         // the widest wave the GPU runs: 32 (NVIDIA) gets console wave64 compute programs whose
         // cross-lane code stays in 32-lane halves translated for waves of 32
         let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
@@ -1612,10 +1611,15 @@ fn create() -> windows::core::Result<Host> {
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
-        let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-            Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
-            ..Default::default()
-        })?;
+        let queue: ID3D12CommandQueue = match crate::skodar::device_made(&device)
+            .or_else(|| crate::slfg::device_made(&device))
+        {
+            Some(q) => q,
+            None => device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                ..Default::default()
+            })?,
+        };
         let compute: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
             Type: crate::queues::COMPUTE_TYPE,
             ..Default::default()
@@ -1751,6 +1755,8 @@ pub(crate) struct HostList {
     /// signature, pipeline, target, viewport, scissor and topology
     /// ([`HostList::pass_state_left`]).
     pass_state: std::sync::atomic::AtomicBool,
+    /// The hudless copy id this list recorded (`crate::hudless`), taken at submission.
+    hudless: std::sync::atomic::AtomicU64,
     /// How often the last use of a texture the list names changed
     /// ([`HostList::uses_key`]), and how often to one that writes it
     /// ([`HostList::texture_writes`]).
@@ -6052,6 +6058,7 @@ impl Host {
                 dirty: std::sync::atomic::AtomicBool::new(lease.is_some()),
                 twins: Mutex::default(),
                 pass_state: std::sync::atomic::AtomicBool::new(false),
+                hudless: std::sync::atomic::AtomicU64::new(0),
                 uses_changed: std::sync::atomic::AtomicU64::new(0),
                 texture_writes: std::sync::atomic::AtomicU64::new(0),
                 prelude,
@@ -8979,6 +8986,7 @@ impl Host {
                 // Its title barriers run, in this order: the layouts they
                 // leave are the textures' from here.
                 list.layouts_submitted();
+                crate::hudless::submitted(list.take_hudless());
                 lists.push(list.list.cast().ok());
             }
             // A list that ends at a bottom-of-pipe value write a queue may
@@ -10211,6 +10219,31 @@ impl HostList {
     pub(crate) fn mark(&self, repeat: Repeat) {
         let bits = u8::from(repeat.syncs) | (u8::from(repeat.again) << 1) | (u8::from(repeat.worked) << 2);
         self.repeat.store(bits, Ordering::Relaxed);
+    }
+
+    pub(crate) fn hudless(&self) -> u64 {
+        self.hudless.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn mark_hudless(&self, id: u64) {
+        self.hudless.store(id, Ordering::Relaxed);
+    }
+
+    pub(crate) fn take_hudless(&self) -> u64 {
+        self.hudless.swap(0, Ordering::Relaxed)
+    }
+
+    pub(crate) fn layout_now(&self, copy: &std::sync::Arc<crate::resource::HostTexture>) -> Option<u32> {
+        if copy.shape() != [1, 1, 1] {
+            return None;
+        }
+        let mut layout = copy.layouts().first()?.1;
+        for (held, _sub, stated) in self.entries.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            if std::sync::Arc::ptr_eq(held, copy) {
+                layout = *stated;
+            }
+        }
+        Some(layout)
     }
 
     /// What [`HostList::mark`] was told.
@@ -12016,7 +12049,7 @@ impl Host {
 
 /// The swap chain formats a presented texture can be copied into: its own
 /// family's.
-fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
+pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     Some(match format.0 {
         27..=32 => DXGI_FORMAT_R8G8B8A8_UNORM,
         87 | 90 | 91 => DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -12027,6 +12060,14 @@ fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
 }
 
 const BUFFERS: u32 = 2;
+
+pub(crate) fn swap_chain_buffer_count() -> u32 {
+    if crate::slfg::ready() {
+        crate::slfg::buffers()
+    } else {
+        crate::dlssfg::swap_chain_buffers(BUFFERS)
+    }
+}
 
 /// Whether the swap chain was made to present without waiting for the
 /// screen's refresh and with tearing allowed (the system says it can:
@@ -12676,10 +12717,16 @@ impl Host {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
             crate::dlssfg::before_resize();
+            crate::slfg::resizing();
+            let buf_count = if crate::slfg::ready() {
+                crate::slfg::buffers()
+            } else {
+                crate::dlssfg::swap_chain_buffers(BUFFERS)
+            };
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
-                    .ResizeBuffers(BUFFERS, width, height, format, swap_chain_flags())
+                    .ResizeBuffers(buf_count, width, height, format, swap_chain_flags())
             };
             match resized {
                 Ok(()) => {
@@ -12829,7 +12876,17 @@ impl Host {
             {
                 let _zone = larp_tracy::zone!("swap chain Present");
                 let called = std::time::Instant::now();
-                presented(p.swap_chain.Present(0, present_flags()));
+                let sl_live = crate::slfg::live();
+                if sl_live {
+                    crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
+                }
+                let present_res = p.swap_chain.Present(0, present_flags());
+                let present_ok = present_res.is_ok();
+                presented(present_res);
+                if sl_live {
+                    crate::slfg::after_present(&p.swap_chain);
+                }
+                crate::dlssfg::skodar_presented(&p.swap_chain, present_ok);
                 if flown != 0 {
                     present_ahead(flown, air, called.elapsed());
                 }
@@ -12872,6 +12929,11 @@ impl Host {
                 )
             });
             TEARING.store(asked.is_ok() && tearing.as_bool(), Ordering::Relaxed);
+            let buf_count = if crate::slfg::ready() {
+                crate::slfg::buffers()
+            } else {
+                crate::dlssfg::swap_chain_buffers(BUFFERS)
+            };
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
@@ -12881,14 +12943,42 @@ impl Host {
                     Quality: 0,
                 },
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: BUFFERS,
+                BufferCount: buf_count,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 Flags: swap_chain_flags().0 as u32,
                 ..Default::default()
             };
-            let swap_chain = factory
-                .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
-                .cast::<IDXGISwapChain3>()?;
+            let skodar = crate::skodar::swap_chain_factory(&factory);
+            let by_skodar = skodar.is_some();
+            let proxied = skodar
+                .or_else(|| crate::slfg::swap_chain_factory(&factory))
+                .map(|(proxy, queue)| {
+                    proxy
+                        .CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None)
+                        .and_then(|s| s.cast::<IDXGISwapChain3>())
+                });
+            let made = |proxied: bool, error: Option<&windows::core::Error>| {
+                if by_skodar {
+                    crate::skodar::swap_chain_made(proxied, error);
+                } else {
+                    crate::slfg::swap_chain_made(proxied, error);
+                }
+            };
+            let swap_chain = match proxied {
+                Some(Ok(swap_chain)) => {
+                    made(true, None);
+                    swap_chain
+                }
+                Some(Err(e)) => {
+                    made(false, Some(&e));
+                    factory
+                        .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
+                        .cast::<IDXGISwapChain3>()?
+                }
+                None => factory
+                    .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
+                    .cast::<IDXGISwapChain3>()?,
+            };
             // DXGI's own Alt+Enter puts the swap chain into its full-screen
             // state, where a flip-model swap chain presents nothing until
             // its buffers are made again for the screen; ours follow the

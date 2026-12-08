@@ -65,6 +65,18 @@ if ($opt['cpu_tweaks'] -eq 'on') {
     $env:LARP_OPUS = 'lib'
     $env:LARP_HOST_DEDUPE = '1'
 }
+# The frame's own work cut (ported from bandaid): the pass over the view heap's buffer views made ahead of the
+# frame on a thread of its own and without looking again at the slots it made, and the fed heap's bytes copied
+# with its lock let go.
+if ($opt['frame_tweaks'] -eq 'on') {
+    $env:LARP_HEAP_AHEAD_PASS = '1'
+    $env:LARP_HEAP_LOOKS = 'lean'
+    $env:LARP_FEED_COPY = 'unlocked'
+}
+# The fed heap's cache write-backs and transient releases copied by the card from the game's memory where it lies.
+if ($opt['inplace'] -eq 'on') { $env:LARP_INPLACE = '1' }
+# The game's threads and the layer's frame threads on one chiplet (third-level cache) of the processor.
+if ($opt['ccd'] -eq 'on') { $env:LARP_CORES = 'ccd' }
 # DualSense adaptive triggers and lightbar.
 $env:LARP_DS_TRIGGERS = @{ on = '1'; off = '0'; test = '2'; presets = '3' }[$opt['ds_triggers']]
 if ($opt['ds_lightbar'] -ne 'default') { $env:LARP_DS_LIGHTBAR = $opt['ds_lightbar'] }

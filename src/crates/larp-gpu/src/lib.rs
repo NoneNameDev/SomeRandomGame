@@ -30,6 +30,8 @@ pub(crate) mod perf_flags;
 mod pix;
 mod made;
 mod heaps;
+mod heapahead;
+pub mod inplace;
 mod sparse;
 pub mod cardmem;
 mod hostmem;

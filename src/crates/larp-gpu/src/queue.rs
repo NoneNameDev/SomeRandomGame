@@ -222,6 +222,29 @@ fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 //
 // A present runs what queues still hold: a wait is not kept across frames.
 
+/// A list of the layer's own that goes before a submission of the title's (`crate::heapahead`):
+/// at once if the queue holds nothing, else behind what it holds, as [`submit_cut`] then puts
+/// the submission behind it.
+fn send_ahead(this: This, list: crate::list::Detached) {
+    let Some(host) = crate::host::host() else {
+        crate::list::recycle(vec![list], &[]);
+        return;
+    };
+    {
+        let mut held = lock(&queue(this).held);
+        if !held.is_empty() {
+            held.push(Held::Run(vec![list], vec![0], [0; 2]));
+            drop(held);
+            let mut waiting = lock(&WAITING);
+            if !waiting.contains(&(this as usize)) {
+                waiting.push(this as usize);
+            }
+            return;
+        }
+    }
+    host.execute_late(vec![list], vec![0], crate::queues::for_kind(queue(this).kind), [0; 2]);
+}
+
 /// A submission to a queue whose lists are cut at their waits.
 /// The lists before the first one that waits run at once if the queue
 /// holds nothing; the rest goes behind what the queue holds, part by part
@@ -668,6 +691,11 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
             lists.iter().flat_map(|&l| crate::list::host_parts(l)),
         );
         if !this.is_null() {
+            // `crate::heapahead`: the frame's pass over the heap's buffer views, made ahead in a list
+            // of its own, goes first in the title's order when one of these lists asked for it.
+            if let Some(ahead) = crate::heapahead::before(lists) {
+                send_ahead(this, ahead);
+            }
             submit_cut(this, lists);
             return;
         }
@@ -948,6 +976,8 @@ extern "system" fn present(
     larp_tracy::title_thread_name("title: presents");
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Present);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Present);
+    // `crate::heapahead`: the pass over the heap's buffer views for the frame that begins.
+    crate::heapahead::kick();
     #[cfg(feature = "diagnostics")]
     crate::copystat::present_begins();
     #[cfg(feature = "diagnostics")]

@@ -96,6 +96,9 @@ $I18N = @{
         chk_dsp          = 'Disable audio DSP convolution (LARP_DSP_CONVOLUTION=0) — mutes reverb and the other side of phone calls'
         chk_vec_loads    = 'Vectorized shader buffer loads (LARP_VEC_LOADS=all — cuts GPU texture-pipe & I-cache stalls)'
         chk_cpu_tweaks   = 'CPU optimizations from bandaid (libopus, libdeflate, AVX2 texture decoding, no duplicate state, QoS)'
+        chk_frame_tweaks = 'Frame work from bandaid: descriptor heap pass ahead of the frame, graphics heap copied without its lock'
+        chk_inplace      = 'Graphics heap copies read by the GPU from game memory, no CPU copy (bandaid INPLACE)'
+        chk_ccd          = 'Keep game threads on one CPU chiplet (Ryzen 9: 8 of 16 cores) - try on and off'
         chk_ds_triggers  = 'DualSense adaptive triggers and lightbar (from the game''s own pad effects)'
         chk_perf         = 'Show F9 performance overlay on startup'
         chk_intro        = 'Play intro video (-Intro)'
@@ -263,6 +266,9 @@ $I18N = @{
         chk_dsp          = 'Отключить DSP-свёртку звука (LARP_DSP_CONVOLUTION=0) — пропадут реверберация и голос собеседника в звонках'
         chk_vec_loads    = 'Векторные чтения буферов в шейдерах (LARP_VEC_LOADS=all — меньше простоев GPU и I-cache)'
         chk_cpu_tweaks   = 'Оптимизации процессора из bandaid (libopus, libdeflate, распаковка текстур на AVX2, без повторов состояния, QoS)'
+        chk_frame_tweaks = 'Работа кадра из bandaid: проход по таблице дескрипторов до кадра, копии графической кучи без блокировки'
+        chk_inplace      = 'Копии графической кучи видеокарта читает прямо из памяти игры, без копии процессором (bandaid INPLACE)'
+        chk_ccd          = 'Потоки игры на одном чиплете процессора (Ryzen 9: 8 из 16 ядер) - проверьте вкл. и выкл.'
         chk_ds_triggers  = 'Адаптивные курки и подсветка DualSense (по эффектам самой игры)'
         chk_perf         = 'Показывать панель производительности (F9) сразу при запуске'
         chk_intro        = 'Показывать вступительный ролик (-Intro)'
@@ -1046,6 +1052,18 @@ $chkVecLoads.Content = T 'chk_vec_loads'; $chkVecLoads.IsChecked = ($opt['vec_lo
 $chkCpuTweaks = New-Object System.Windows.Controls.CheckBox
 $chkCpuTweaks.Content = T 'chk_cpu_tweaks'; $chkCpuTweaks.IsChecked = ($opt['cpu_tweaks'] -eq 'on')
 [void]$cardFlags.Body.Children.Add($chkCpuTweaks)
+
+$chkFrameTweaks = New-Object System.Windows.Controls.CheckBox
+$chkFrameTweaks.Content = T 'chk_frame_tweaks'; $chkFrameTweaks.IsChecked = ($opt['frame_tweaks'] -eq 'on')
+[void]$cardFlags.Body.Children.Add($chkFrameTweaks)
+
+$chkInplace = New-Object System.Windows.Controls.CheckBox
+$chkInplace.Content = T 'chk_inplace'; $chkInplace.IsChecked = ($opt['inplace'] -eq 'on')
+[void]$cardFlags.Body.Children.Add($chkInplace)
+
+$chkCcd = New-Object System.Windows.Controls.CheckBox
+$chkCcd.Content = T 'chk_ccd'; $chkCcd.IsChecked = ($opt['ccd'] -eq 'on')
+[void]$cardFlags.Body.Children.Add($chkCcd)
 
 $chkDsTriggers = New-Object System.Windows.Controls.CheckBox
 $chkDsTriggers.Content = T 'chk_ds_triggers'; $chkDsTriggers.IsChecked = ($opt['ds_triggers'] -ne 'off')
@@ -2190,6 +2208,9 @@ function Save-All {
     Set-Option $ini 'dsp_convolution' $(if ($chkDspOff.IsChecked) { 'off' } else { 'on' })
     Set-Option $ini 'vec_loads'       $(if ($chkVecLoads.IsChecked) { 'all' } else { 'off' })
     Set-Option $ini 'cpu_tweaks'      $(if ($chkCpuTweaks.IsChecked) { 'on' } else { 'off' })
+    Set-Option $ini 'frame_tweaks'    $(if ($chkFrameTweaks.IsChecked) { 'on' } else { 'off' })
+    Set-Option $ini 'inplace'         $(if ($chkInplace.IsChecked) { 'on' } else { 'off' })
+    Set-Option $ini 'ccd'             $(if ($chkCcd.IsChecked) { 'on' } else { 'off' })
     # test / presets stay as options.ini has them while the box is ticked.
     Set-Option $ini 'ds_triggers'     $(if (-not $chkDsTriggers.IsChecked) { 'off' } elseif ($opt['ds_triggers'] -ne 'off') { $opt['ds_triggers'] } else { 'on' })
     Set-Option $ini 'mnk'             $(if ($chkMnk.IsChecked) { 'on' } else { 'off' })

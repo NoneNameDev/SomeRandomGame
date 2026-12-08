@@ -119,3 +119,27 @@ pub(crate) fn shown(at: usize, len: usize) -> bool {
     }
     true
 }
+
+/// `LARP_INPLACE` (`crate::inplace`): the views that show `[at, at + len)` now, as runs
+/// of (section handle, offset in the section, title address, bytes) in address order, runs of one section
+/// whose bytes follow on joined; false (and `out` as far as it got) if some byte of the range is no view's.
+pub(crate) fn runs(at: usize, len: usize, out: &mut Vec<(usize, u64, usize, usize)>) -> bool {
+    out.clear();
+    let v = views();
+    let end = at.saturating_add(len);
+    let mut a = at;
+    while a < end {
+        let Some((&base, &(bytes, section, offset))) = v.views.range(..=a).next_back().filter(|(base, view)| *base + view.0 > a)
+        else {
+            return false;
+        };
+        let b = end.min(base + bytes);
+        let off = offset + (a - base) as u64;
+        match out.last_mut() {
+            Some(last) if last.0 == section && last.1 + last.3 as u64 == off => last.3 += b - a,
+            _ => out.push((section, off, a, b - a)),
+        }
+        a = b;
+    }
+    true
+}

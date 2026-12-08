@@ -1684,6 +1684,46 @@ pub(crate) static HEAP_SWEEP_FOUND: [AtomicU64; 5] = [const { AtomicU64::new(0) 
 #[cfg(feature = "diagnostics")]
 const SWEEP_PASSES: usize = 16;
 
+/// `LARP_HEAP_LOOKS=lean` (after bandaid; off unless set): the heap pass looks at a slot when something
+/// names it, and "written" is one of the names (`HostHeap::note_buffer` puts the slot among the changed).
+/// But the pass's own making of a slot (`HostHeap::mirror`) writes it too, so every slot the pass makes
+/// was named again and looked at again by the next pass, which found it made and its pick as it was:
+/// about half of all looks, bandaid counted. Lean: a slot the pass's own making writes is not put among
+/// the changed. Whatever changes it later (the title writes the slot again, a release ends its view,
+/// the host copies of its memory change) names it as before.
+pub(crate) fn looks_lean() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_HEAP_LOOKS").is_ok_and(|v| v.trim() == "lean");
+        if on {
+            tracing::info!("heap pass: a slot the pass itself makes is not looked at again by the next pass (LARP_HEAP_LOOKS=lean)");
+        }
+        on
+    })
+}
+
+thread_local! {
+    /// With [`looks_lean`]: the host heap (its address) and the title slot, plus one, that the heap pass on
+    /// this thread is looking at now; (0, 0) outside the pass's looks.
+    static PASS_MAKING: std::cell::Cell<(usize, u32)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// Whether the heap pass on this thread is looking at slot `index` of host heap `heap` (its address)
+/// now, with [`looks_lean`] on (`HostHeap::note_buffer`).
+#[inline]
+pub(crate) fn pass_making(heap: usize, index: u32) -> bool {
+    PASS_MAKING.get() == (heap, index.wrapping_add(1))
+}
+
+/// Clears [`PASS_MAKING`] when the pass's looks end, however they end.
+struct PassMakingEnd;
+
+impl Drop for PassMakingEnd {
+    fn drop(&mut self) {
+        PASS_MAKING.set((0, 0));
+    }
+}
+
 /// What the pass over the buffer views shaders pick by index
 /// ([`State::heap_buffers`]) keeps of a title slot from pass to pass.
 struct Picked {
@@ -3547,12 +3587,12 @@ impl State {
         {
             return Some(self.heap_tables[0].2);
         }
-        let heap = self
+        let (object, heap) = self
             .heaps
             .iter()
             .filter(|&&h| h != 0)
-            .map(|&h| crate::descriptor::heap(h as This))
-            .find(|h| !h.samplers())?;
+            .map(|&h| (h, crate::descriptor::heap(h as This)))
+            .find(|(_, h)| !h.samplers())?;
         let host = heap.host()?;
         let gpu = host.strides_gpu()?;
         let asked = (id, self.heaps, gpu);
@@ -3561,13 +3601,18 @@ impl State {
         }
         self.heap_tables[0] = asked;
         // One key per list, as textures have: no title resource is there.
-        const ONCE: usize = usize::MAX - 0x5e;
+        const ONCE: usize = crate::heapahead::ASKED;
         if !list.first_use(ONCE) {
             return Some(gpu);
         }
         // The list may outlive the title's heap object, which owns the table.
         if let Some(buffer) = host.strides_buffer() {
             list.keep(buffer);
+        }
+        // `crate::heapahead` (`LARP_HEAP_AHEAD_PASS=1`): the frame's pass was made ahead of the frame into a
+        // list of its own, which is sent before the first list that asked here.
+        if crate::heapahead::serves(object as usize) {
+            return Some(gpu);
         }
         // The pass itself once per frame: per list it ran up to 51 times a
         // frame over 81,000 views and 4,100 host copies, 18 s of every
@@ -3579,6 +3624,15 @@ impl State {
         if FRAME.swap(frame, Ordering::Relaxed) == frame {
             return Some(gpu);
         }
+        Self::heap_pass(heap, host, list);
+        Some(gpu)
+    }
+
+    /// The pass of [`State::heap_buffers`] over the buffer views of `heap` (its host side `host`): what
+    /// it asks to be brought up to date hangs on `list`, to be done when that is submitted. Inside the
+    /// first list of a frame that asks, or ahead of the frame in a list of its own (`crate::heapahead`).
+    pub(crate) fn heap_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::host::HostHeap, list: &HostList) {
+        let frame = crate::frame::current();
         let started = std::time::Instant::now();
         // Diagnostics: the pass is a phase of its own (`crate::vmcalls`).
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::HeapPass);
@@ -3671,7 +3725,12 @@ impl State {
         // it is named below.
         static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let mut alive = !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
+        let lean = looks_lean().then_some(std::ptr::from_ref(host) as usize);
+        let _not_making = PassMakingEnd;
         for (n, &index) in slots.iter().enumerate() {
+            if let Some(host_key) = lean {
+                PASS_MAKING.set((host_key, index.wrapping_add(1)));
+            }
             // For a slot of the sweep's share: whether the title wrote it
             // since the pass began, and the counts now. Taken before the
             // look, which may make a copy itself.
@@ -3769,6 +3828,7 @@ impl State {
                 picks.put(index, now);
             }
         }
+        drop(_not_making);
         // Per host copy, the span its picked views cover ([`Picks`]' own).
         let views = picks.views;
         let spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> = picks
@@ -3822,7 +3882,6 @@ impl State {
                 "buffer views picked by index: those of the heap made ready"
             );
         }
-        Some(gpu)
     }
 
     /// For the frame listing, after a dropped dispatch's line: its group

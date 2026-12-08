@@ -1353,7 +1353,9 @@ impl HostHeap {
             }
             buffers.remove(&index)
         };
-        if was {
+        // `LARP_HEAP_LOOKS=lean` (`crate::draw::looks_lean`, after bandaid): not where the heap pass's own
+        // making of this very slot writes it; that pass keeps the slot's pick from the state after the making.
+        if was && !crate::draw::pass_making(std::ptr::from_ref(self) as usize, index) {
             self.changed
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())

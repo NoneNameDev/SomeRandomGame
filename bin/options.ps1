@@ -18,6 +18,9 @@ $OptionDefaults = [ordered]@{
     vec_loads       = 'off'
     mnk             = 'on'
     cpu_tweaks      = 'on'
+    frame_tweaks    = 'on'
+    inplace         = 'on'
+    ccd             = 'off'
     ds_triggers     = 'on'
     ds_lightbar     = 'default'
     licenses        = 'all'
@@ -99,6 +102,11 @@ function Read-Options([string]$Ini) {
     }
     if ($opt['cpu_tweaks'] -notin 'on', 'off') {
         throw "${Ini}: cpu_tweaks is on or off, not $($opt['cpu_tweaks'])"
+    }
+    foreach ($k in 'frame_tweaks', 'inplace', 'ccd') {
+        if ($opt[$k] -notin 'on', 'off') {
+            throw "${Ini}: $k is on or off, not $($opt[$k])"
+        }
     }
     if ($opt['ds_triggers'] -notin 'on', 'off', 'test', 'presets') {
         throw "${Ini}: ds_triggers is on, off, test or presets, not $($opt['ds_triggers'])"

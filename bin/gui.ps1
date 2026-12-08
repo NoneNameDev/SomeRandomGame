@@ -95,6 +95,8 @@ $I18N = @{
         chk_mnk          = 'Mouse & Keyboard support (use bindings.ini)'
         chk_dsp          = 'Disable audio DSP convolution (LARP_DSP_CONVOLUTION=0) — mutes reverb and the other side of phone calls'
         chk_vec_loads    = 'Vectorized shader buffer loads (LARP_VEC_LOADS=all — cuts GPU texture-pipe & I-cache stalls)'
+        chk_cpu_tweaks   = 'CPU optimizations from bandaid (libopus, libdeflate, AVX2 texture decoding, no duplicate state, QoS)'
+        chk_ds_triggers  = 'DualSense adaptive triggers and lightbar (from the game''s own pad effects)'
         chk_perf         = 'Show F9 performance overlay on startup'
         chk_intro        = 'Play intro video (-Intro)'
         chk_diag         = 'Diagnostics build (larp-diag.exe — MUCH lower FPS, debugging only!)'
@@ -260,6 +262,8 @@ $I18N = @{
         chk_mnk          = 'Клавиатура и мышь (использовать bindings.ini)'
         chk_dsp          = 'Отключить DSP-свёртку звука (LARP_DSP_CONVOLUTION=0) — пропадут реверберация и голос собеседника в звонках'
         chk_vec_loads    = 'Векторные чтения буферов в шейдерах (LARP_VEC_LOADS=all — меньше простоев GPU и I-cache)'
+        chk_cpu_tweaks   = 'Оптимизации процессора из bandaid (libopus, libdeflate, распаковка текстур на AVX2, без повторов состояния, QoS)'
+        chk_ds_triggers  = 'Адаптивные курки и подсветка DualSense (по эффектам самой игры)'
         chk_perf         = 'Показывать панель производительности (F9) сразу при запуске'
         chk_intro        = 'Показывать вступительный ролик (-Intro)'
         chk_diag         = 'Диагностическая сборка (larp-diag.exe — СИЛЬНО снижает FPS, только для отладки!)'
@@ -1038,6 +1042,14 @@ $chkDspOff.Content = T 'chk_dsp'; $chkDspOff.IsChecked = ($opt['dsp_convolution'
 $chkVecLoads = New-Object System.Windows.Controls.CheckBox
 $chkVecLoads.Content = T 'chk_vec_loads'; $chkVecLoads.IsChecked = ($opt['vec_loads'] -eq 'all')
 [void]$cardFlags.Body.Children.Add($chkVecLoads)
+
+$chkCpuTweaks = New-Object System.Windows.Controls.CheckBox
+$chkCpuTweaks.Content = T 'chk_cpu_tweaks'; $chkCpuTweaks.IsChecked = ($opt['cpu_tweaks'] -eq 'on')
+[void]$cardFlags.Body.Children.Add($chkCpuTweaks)
+
+$chkDsTriggers = New-Object System.Windows.Controls.CheckBox
+$chkDsTriggers.Content = T 'chk_ds_triggers'; $chkDsTriggers.IsChecked = ($opt['ds_triggers'] -ne 'off')
+[void]$cardFlags.Body.Children.Add($chkDsTriggers)
 
 $chkPerf = New-Object System.Windows.Controls.CheckBox
 $chkPerf.Content = T 'chk_perf'; $chkPerf.IsChecked = ($opt['perf_overlay'] -eq 'on')
@@ -2177,6 +2189,9 @@ function Save-All {
     Set-Option $ini 'perf_overlay'    $(if ($chkPerf.IsChecked) { 'on' } else { 'off' })
     Set-Option $ini 'dsp_convolution' $(if ($chkDspOff.IsChecked) { 'off' } else { 'on' })
     Set-Option $ini 'vec_loads'       $(if ($chkVecLoads.IsChecked) { 'all' } else { 'off' })
+    Set-Option $ini 'cpu_tweaks'      $(if ($chkCpuTweaks.IsChecked) { 'on' } else { 'off' })
+    # test / presets stay as options.ini has them while the box is ticked.
+    Set-Option $ini 'ds_triggers'     $(if (-not $chkDsTriggers.IsChecked) { 'off' } elseif ($opt['ds_triggers'] -ne 'off') { $opt['ds_triggers'] } else { 'on' })
     Set-Option $ini 'mnk'             $(if ($chkMnk.IsChecked) { 'on' } else { 'off' })
     Set-Option $ini 'licenses'        (Get-ComboValue $cLic)
     if ($cDlssPreset) { Set-Option $ini 'dlss_preset' (Get-ComboValue $cDlssPreset) }

@@ -86,6 +86,8 @@ In accordance with **Section 5 of the GNU General Public License v3.0**:
 | `lod_scale` / `small_cull_threshold` | `default` / `default` | Prevents shadow-caster LOD popping |
 | `stream_budget` / `card_budget` / `kept_max_mb` | `6000` / `10200` / `2560` | Keeps VRAM within 12 GB without missing textures |
 | `dsp_convolution` | `on` | Phone calls and reverb (off mutes the other side of a call) |
+| `cpu_tweaks` | `on` | Processor work cut ported from [bandaid](https://github.com/dsvk/bandaid): libopus, libdeflate, BCPack on AVX2, no duplicate fixed-function state, QoS / no priority boosts, no background shader work |
+| `ds_triggers` / `ds_lightbar` | `on` / `default` | DualSense adaptive triggers and lightbar from the game's own pad effects |
 
 > **Tip:** If subtle contact shadows still shimmer on your GPU, set `directional_screen_space_shadow_quality = 0` in the **RT & Shadows** tab or switch `upscaler_mode = quality`.
 

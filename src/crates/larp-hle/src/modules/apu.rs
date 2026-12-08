@@ -130,8 +130,105 @@ pub struct Connection {
     state: Mutex<State>,
 }
 
+/// From bandaid (dsvk/bandaid, GPL-3.0), `LARP_OPUS` (read once): `lib`
+/// decodes with the reference library (libopus 1.5.2, `larp_opus`, built from
+/// its sources with its x86 fast paths chosen at run time); `check` decodes
+/// every packet with both, gives the title opus-pure's samples, and says the
+/// first packets whose samples differ by more than a small tolerance (two
+/// float decoders need not agree bit for bit); else opus-pure, as before.
+enum Dec {
+    Pure(OpusDecoder),
+    Lib(larp_opus::Decoder),
+    Check(OpusDecoder, larp_opus::Decoder, Vec<f32>),
+}
+
+/// `LARP_OPUS`: 0 opus-pure, 1 lib, 2 check.
+fn opus_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let m = match std::env::var("LARP_OPUS").as_deref().map(str::trim) {
+            Ok("lib") => 1,
+            Ok("check") => 2,
+            _ => 0,
+        };
+        if m != 0 {
+            tracing::info!(
+                mode = if m == 1 { "lib" } else { "check" },
+                "audio decoder: Opus packets decoded with libopus 1.5.2 (LARP_OPUS)"
+            );
+        }
+        m
+    })
+}
+
+impl Dec {
+    fn new(rate: u32, channels: usize) -> Result<Dec, String> {
+        let pure = || OpusDecoder::new(rate as _, channels).map_err(|e| format!("{e:?}"));
+        let lib = || larp_opus::Decoder::new(rate, channels).map_err(|e| format!("libopus {}", e.0));
+        Ok(match opus_mode() {
+            1 => Dec::Lib(lib()?),
+            2 => Dec::Check(pure()?, lib()?, Vec::new()),
+            _ => Dec::Pure(pure()?),
+        })
+    }
+
+    fn channels(&self) -> usize {
+        match self {
+            Dec::Pure(d) | Dec::Check(d, ..) => d.channels(),
+            Dec::Lib(d) => d.channels(),
+        }
+    }
+
+    fn reset_state(&mut self) {
+        match self {
+            Dec::Pure(d) => {
+                let _ = d.reset_state();
+            }
+            Dec::Lib(d) => {
+                let _ = d.reset_state();
+            }
+            Dec::Check(a, b, _) => {
+                let _ = a.reset_state();
+                let _ = b.reset_state();
+            }
+        }
+    }
+
+    fn decode(&mut self, packet: &[u8], max: usize, pcm: &mut [f32]) -> Result<usize, String> {
+        match self {
+            Dec::Pure(d) => d.decode(packet, max, pcm).map_err(|e| format!("{e:?}")),
+            Dec::Lib(d) => d.decode(packet, max, pcm).map_err(|e| format!("libopus {}", e.0)),
+            Dec::Check(a, b, other) => {
+                let r = a.decode(packet, max, pcm).map_err(|e| format!("{e:?}"));
+                other.resize(pcm.len(), 0.0);
+                let s = b.decode(packet, max, other);
+                let channels = a.channels();
+                let worst = match (&r, &s) {
+                    (Ok(n), Ok(m)) if n == m => {
+                        let k = n * channels;
+                        pcm[..k].iter().zip(&other[..k]).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max)
+                    }
+                    (Err(_), Err(_)) => 0.0,
+                    _ => f32::INFINITY,
+                };
+                static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if worst > 1e-3 && SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+                    tracing::warn!(
+                        bytes = packet.len(),
+                        pure = ?r.as_ref().ok(),
+                        lib = ?s.as_ref().ok(),
+                        worst,
+                        "audio decoder (LARP_OPUS=check): libopus and opus-pure differ on a packet (the first 8 said)"
+                    );
+                }
+                r
+            }
+        }
+    }
+}
+
 struct State {
-    streams: Vec<Option<OpusDecoder>>,
+    streams: Vec<Option<Dec>>,
     /// Results not yet dequeued, per stream.
     queued: Vec<u32>,
     results: VecDeque<ApuResult>,
@@ -272,7 +369,7 @@ pub extern "system" fn XApuEnqueueCommand(
             result.error = if decoder.is_some() {
                 ALREADY_ACTIVE
             } else {
-                match OpusDecoder::new(48_000, channels as usize) {
+                match Dec::new(48_000, channels as usize) {
                     Ok(d) if (1..=2).contains(&channels) => {
                         *decoder = Some(d);
                         S_OK
@@ -320,7 +417,7 @@ pub extern "system" fn XApuEnqueueCommand(
 
 /// Decodes one packet into the command's output buffer, keeping the frames
 /// from `first_frame` on, at most `frame_count` of them.
-fn process(decoder: &mut OpusDecoder, options: u32, command: &Process, result: &mut ApuResult) {
+fn process(decoder: &mut Dec, options: u32, command: &Process, result: &mut ApuResult) {
     let channels = decoder.channels();
     let (input, input_length) = (command.input, command.input_length);
     let (output, output_length) = (command.output, command.output_length);

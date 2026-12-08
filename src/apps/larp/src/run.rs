@@ -119,6 +119,9 @@ pub fn run(
         println!("not executing (pass --execute to start the title)");
         return Ok(());
     }
+    // A DualSense's adaptive triggers from the title's pad effects: a hook on its pad apply, placed in the
+    // image as it runs (relocated, its imports bound), as bandaid places it.
+    larp_hle::modules::gameinput::dualsense::install_hook();
     // Which processors title threads run on, before anything starts one.
     larp_hle::modules::placement::start();
     // The settings file before the hooks that read it.

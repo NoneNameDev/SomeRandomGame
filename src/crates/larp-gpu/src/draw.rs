@@ -438,6 +438,124 @@ pub(crate) struct State {
     /// the copy, the address and bytes asked): a draw that records nothing
     /// again still notes its use of each ([`crate::shadow::Shadow::used_by`]).
     input_copies: Vec<(bool, std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
+    /// The fixed-function state the host list has from our sends
+    /// (`LARP_HOST_DEDUPE`, [`HostFixed`]).
+    fixed: HostFixed,
+}
+
+/// From bandaid (dsvk/bandaid, GPL-3.0; `LARP_HOST_DEDUPE=1`): the
+/// fixed-function state the host list ([`HostList::id`]) has from the
+/// translation's sends, so a set call the list has already is not sent again.
+/// Nothing is known at another list, after [`HostFixed::forget`] (a new host
+/// list after a cut, a pass of the layer's or foreign code that set its own
+/// state: `State::set_again`) and at the state's clear.
+#[derive(Default)]
+struct HostFixed {
+    list: u64,
+    topology: Option<i32>,
+    viewports: Option<Vec<[u32; 6]>>,
+    scissors: Option<Vec<[i32; 4]>>,
+    blend: Option<Option<[u32; 4]>>,
+    stencil: Option<u32>,
+    depth_bounds: Option<[u32; 2]>,
+}
+
+impl HostFixed {
+    /// Whether set calls the host list has already are left out
+    /// (`LARP_HOST_DEDUPE=1`), read once.
+    fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            let on = std::env::var("LARP_HOST_DEDUPE").is_ok_and(|v| v.trim() == "1");
+            if on {
+                tracing::info!(
+                    "host lists: topology, viewports, scissors, blend factor, stencil reference and depth bounds are \
+                     sent only when the host list has other ones (LARP_HOST_DEDUPE=1)"
+                );
+            }
+            on
+        })
+    }
+
+    fn forget(&mut self) {
+        let list = self.list;
+        *self = HostFixed { list, ..Default::default() };
+    }
+
+    #[inline]
+    fn at(&mut self, list: &HostList) -> &mut Self {
+        let id = list.id();
+        if self.list != id {
+            self.forget();
+            self.list = id;
+        }
+        self
+    }
+
+    /// Whether to send: always with dedupe off; else when the list has another.
+    #[inline]
+    fn send(same: bool) -> bool {
+        !(same && Self::on())
+    }
+
+    fn topology(&mut self, list: &HostList, host: i32) {
+        let f = self.at(list);
+        if Self::send(f.topology == Some(host)) {
+            f.topology = Some(host);
+            // SAFETY: an open list.
+            unsafe { list.list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(host)) };
+        }
+    }
+
+    fn viewports(&mut self, list: &HostList, v: &[D3D12_VIEWPORT]) {
+        let bits = |v: &D3D12_VIEWPORT| [v.TopLeftX, v.TopLeftY, v.Width, v.Height, v.MinDepth, v.MaxDepth].map(f32::to_bits);
+        let f = self.at(list);
+        let same = f.viewports.as_ref().is_some_and(|had| had.len() == v.len() && had.iter().zip(v).all(|(h, v)| *h == bits(v)));
+        if Self::send(same) {
+            let had = f.viewports.get_or_insert_with(Vec::new);
+            had.clear();
+            had.extend(v.iter().map(bits));
+            viewports(list, v);
+        }
+    }
+
+    fn scissors(&mut self, list: &HostList, r: &[RECT]) {
+        let words = |r: &RECT| [r.left, r.top, r.right, r.bottom];
+        let f = self.at(list);
+        let same = f.scissors.as_ref().is_some_and(|had| had.len() == r.len() && had.iter().zip(r).all(|(h, r)| *h == words(r)));
+        if Self::send(same) {
+            let had = f.scissors.get_or_insert_with(Vec::new);
+            had.clear();
+            had.extend(r.iter().map(words));
+            scissors(list, r);
+        }
+    }
+
+    fn blend(&mut self, list: &HostList, factor: Option<&[f32; 4]>) {
+        let bits = factor.map(|f| f.map(f32::to_bits));
+        let f = self.at(list);
+        if Self::send(f.blend == Some(bits)) {
+            f.blend = Some(bits);
+            blend_factor(list, factor);
+        }
+    }
+
+    fn stencil(&mut self, list: &HostList, reference: u32) {
+        let f = self.at(list);
+        if Self::send(f.stencil == Some(reference)) {
+            f.stencil = Some(reference);
+            stencil_ref(list, reference);
+        }
+    }
+
+    fn depth_bounds(&mut self, list: &HostList, min: f32, max: f32) {
+        let bits = [min.to_bits(), max.to_bits()];
+        let f = self.at(list);
+        if Self::send(f.depth_bounds == Some(bits)) {
+            f.depth_bounds = Some(bits);
+            depth_bounds(list, min, max);
+        }
+    }
 }
 
 /// What a recording of the vertex buffers or the index buffer on a host list
@@ -2043,7 +2161,9 @@ impl State {
             input_vertex,
             input_index,
             input_copies,
+            fixed,
         } = self;
+        fixed.forget();
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
         }
@@ -2152,11 +2272,8 @@ impl State {
             }
             t => t,
         };
-        // SAFETY: an open list.
-        unsafe {
-            list.list
-                .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(host as i32))
-        };
+        // Sent unless the host list has it (`LARP_HOST_DEDUPE`).
+        self.fixed.topology(list, host as i32);
     }
 
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
@@ -2491,28 +2608,29 @@ impl State {
     pub(crate) fn set_viewports(&mut self, list: &HostList, viewports: &[D3D12_VIEWPORT]) {
         self.viewports.clear();
         self.viewports.extend_from_slice(viewports);
-        crate::draw::viewports(list, viewports);
+        // Sent unless the host list has them (`LARP_HOST_DEDUPE`); the same below.
+        self.fixed.viewports(list, viewports);
     }
 
     pub(crate) fn set_scissors(&mut self, list: &HostList, rects: &[RECT]) {
         self.scissors.clear();
         self.scissors.extend_from_slice(rects);
-        crate::draw::scissors(list, rects);
+        self.fixed.scissors(list, rects);
     }
 
     pub(crate) fn set_blend_factor(&mut self, list: &HostList, factor: Option<&[f32; 4]>) {
         self.blend = factor.copied();
-        crate::draw::blend_factor(list, factor);
+        self.fixed.blend(list, factor);
     }
 
     pub(crate) fn set_stencil_ref(&mut self, list: &HostList, reference: u32) {
         self.stencil = Some(reference);
-        crate::draw::stencil_ref(list, reference);
+        self.fixed.stencil(list, reference);
     }
 
     pub(crate) fn set_depth_bounds(&mut self, list: &HostList, min: f32, max: f32) {
         self.depth_bounds = Some([min, max]);
-        crate::draw::depth_bounds(list, min, max);
+        self.fixed.depth_bounds(list, min, max);
     }
 
     /// Work of the layer's recorded on the host list set its own compute root signature and
@@ -2551,6 +2669,8 @@ impl State {
     /// The host list has none of the state the title set: the pipeline, root
     /// signatures and heaps are set by the next bind, the rest here.
     fn set_again(&mut self, list: &HostList) {
+        // The host list has none of what was sent before.
+        self.fixed.forget();
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];

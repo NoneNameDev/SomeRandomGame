@@ -1607,6 +1607,23 @@ fn create() -> windows::core::Result<Host> {
         #[cfg(feature = "aftermath")]
         crate::aftermath::initialize(&device);
         enhanced_barriers(&device)?;
+        // From bandaid (dsvk/bandaid, GPL-3.0): `LARP_D3D12_BACKGROUND=0` turns
+        // the runtime's background work off for the run: the "D3D Background
+        // Thread"s that compile shaders again for minutes after pipelines were
+        // made took 30 to 150 ms of processor a frame in bursts in its traces.
+        // Whether the card is slower with the shaders it then keeps is not
+        // known, hence a switch.
+        if std::env::var_os("LARP_D3D12_BACKGROUND").is_some_and(|v| v == "0")
+            && let Ok(device6) = device.cast::<ID3D12Device6>()
+        {
+            let set = device6.SetBackgroundProcessingMode(
+                D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK,
+                D3D12_MEASUREMENTS_ACTION_KEEP_ALL,
+                None,
+                None,
+            );
+            tracing::info!(ok = set.is_ok(), "host device: the runtime's background shader work is off (LARP_D3D12_BACKGROUND=0)");
+        }
         // the widest wave the GPU runs: 32 (NVIDIA) gets console wave64 compute programs whose
         // cross-lane code stays in 32-lane halves translated for waves of 32
         let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();

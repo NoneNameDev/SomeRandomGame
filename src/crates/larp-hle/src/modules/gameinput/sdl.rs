@@ -135,6 +135,10 @@ api! {
     get_gamepad_button: c"SDL_GetGamepadButton" => unsafe extern "C" fn(Gamepad, c_int) -> bool,
     get_gamepad_axis: c"SDL_GetGamepadAxis" => unsafe extern "C" fn(Gamepad, c_int) -> i16,
     rumble_gamepad: c"SDL_RumbleGamepad" => unsafe extern "C" fn(Gamepad, u16, u16, u32) -> bool,
+    get_gamepad_vendor: c"SDL_GetGamepadVendor" => unsafe extern "C" fn(Gamepad) -> u16,
+    get_gamepad_product: c"SDL_GetGamepadProduct" => unsafe extern "C" fn(Gamepad) -> u16,
+    send_gamepad_effect: c"SDL_SendGamepadEffect" => unsafe extern "C" fn(Gamepad, *const c_void, c_int) -> bool,
+    set_gamepad_led: c"SDL_SetGamepadLED" => unsafe extern "C" fn(Gamepad, u8, u8, u8) -> bool,
 }
 
 impl Api {
@@ -321,6 +325,10 @@ struct Pad {
     raw: Raw,
     /// The speeds being held, and when they were last sent.
     rumble: Option<((u16, u16), Instant)>,
+    /// A DualSense: its adaptive triggers are sent what the title asks for
+    /// (`super::dualsense`), and the effects sent last.
+    dualsense: bool,
+    triggers_sent: super::dualsense::Triggers,
 }
 
 /// A pad's state as SDL gives it: our button bits, the axes.
@@ -429,6 +437,7 @@ impl Thread<'_> {
         self.plug();
         self.read();
         self.rumble();
+        self.triggers();
     }
 
     /// Closes the pads that went, opens those that came.
@@ -473,12 +482,23 @@ impl Thread<'_> {
             let name = unsafe { text((self.api.get_gamepad_name)(gamepad)) };
             tracing::info!(slot, "host pads: connected: {name}");
             let raw = Raw::read(&self.api, gamepad);
+            // SAFETY: an open gamepad.
+            let dualsense = unsafe {
+                super::dualsense::is_dualsense((self.api.get_gamepad_vendor)(gamepad), (self.api.get_gamepad_product)(gamepad))
+            };
+            if dualsense && let Some([r, g, b]) = super::dualsense::lightbar() {
+                // SAFETY: as above.
+                let set = unsafe { (self.api.set_gamepad_led)(gamepad, r, g, b) };
+                tracing::info!(slot, set, "host pads: DualSense lightbar #{r:02X}{g:02X}{b:02X} (LARP_DS_LIGHTBAR=off to keep its own)");
+            }
             self.pads[slot] = Some(Pad {
                 id,
                 gamepad,
                 name,
                 raw,
                 rumble: None,
+                dualsense,
+                triggers_sent: Default::default(),
             });
             self.changes[slot] = self.changes[slot].wrapping_add(1);
             lock(&self.shared.pads)[slot] = Some(Snapshot {
@@ -519,6 +539,32 @@ impl Thread<'_> {
 
     /// Sends the speeds the title asked for, and again those held (a request
     /// for an empty slot is dropped, as XInput's fails); 0, 0 stops.
+    /// Sends each DualSense the adaptive-trigger effects the title asks for
+    /// now, where they changed (`super::dualsense::triggers`).
+    fn triggers(&mut self) {
+        if !super::dualsense::enabled() {
+            return;
+        }
+        let wanted = super::dualsense::triggers();
+        for pad in self.pads.iter_mut().flatten().filter(|p| p.dualsense) {
+            let next = super::dualsense::transition(pad.triggers_sent, wanted);
+            if next == pad.triggers_sent {
+                continue;
+            }
+            let packet = super::dualsense::effect_packet(&next);
+            // SAFETY: an open gamepad and the packet's bytes.
+            let sent = packet[0] == 0
+                || unsafe { (self.api.send_gamepad_effect)(pad.gamepad, packet.as_ptr().cast(), packet.len() as c_int) };
+            if !sent {
+                static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    tracing::warn!("host pads: SDL refused a DualSense trigger effect: {}", self.api.error());
+                }
+            }
+            pad.triggers_sent = next;
+        }
+    }
+
     fn rumble(&mut self) {
         let asked = std::mem::take(&mut *lock(&self.shared.rumble));
         for (slot, pad) in self.pads.iter_mut().enumerate() {

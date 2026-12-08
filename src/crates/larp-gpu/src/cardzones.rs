@@ -271,6 +271,8 @@ pub(crate) fn mark(list: &HostList, what: u64, name: impl FnOnce() -> Cow<'stati
 }
 
 /// [`mark`] for work of the layer's own, by its name.
+pub(crate) const AFTER_UPSCALER: &str = "after upscaler";
+
 #[inline(always)]
 pub(crate) fn own(list: &HostList, name: &'static str) {
     mark(list, name.as_ptr() as u64, || Cow::Borrowed(name));

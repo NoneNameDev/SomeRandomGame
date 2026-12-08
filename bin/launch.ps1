@@ -54,6 +54,33 @@ if ($opt['keep_drawn'] -ne 'default') { $env:LARP_KEEP_DRAWN = $opt['keep_drawn'
 if ($opt['dlss_preset'] -ne 'default') { $env:LARP_DLSS_PRESET = $opt['dlss_preset'].ToUpperInvariant() }
 if ($opt['dsp_convolution'] -eq 'off') { $env:LARP_DSP_CONVOLUTION = '0' }
 if ($opt['vec_loads'] -eq 'all') { $env:LARP_VEC_LOADS = 'all' }
+# Processor work cut (ported from bandaid): the process's quality of service and priority boosts, the runtime's
+# background shader work, BCPack on AVX2, zlib with libdeflate, Opus with libopus, fixed-function state not sent twice.
+if ($opt['cpu_tweaks'] -eq 'on') {
+    $env:LARP_QOS = 'high'
+    $env:LARP_NO_BOOST = '1'
+    $env:LARP_D3D12_BACKGROUND = '0'
+    $env:LARP_BCPACK_AVX2 = '1'
+    $env:LARP_INFLATE = 'libdeflate'
+    $env:LARP_OPUS = 'lib'
+    $env:LARP_HOST_DEDUPE = '1'
+}
+# The frame's own work cut (ported from bandaid): the pass over the view heap's buffer views made ahead of the
+# frame on a thread of its own and without looking again at the slots it made, and the fed heap's bytes copied
+# with its lock let go, and the copy queue's runs worked out by sorting.
+if ($opt['frame_tweaks'] -eq 'on') {
+    $env:LARP_HEAP_AHEAD_PASS = '1'
+    $env:LARP_HEAP_LOOKS = 'lean'
+    $env:LARP_FEED_COPY = 'unlocked'
+    $env:LARP_COPY_FAST = '1'
+}
+# The fed heap's cache write-backs and transient releases copied by the card from the game's memory where it lies.
+if ($opt['inplace'] -eq 'on') { $env:LARP_INPLACE = '1' }
+# The game's threads and the layer's frame threads on one chiplet (third-level cache) of the processor.
+if ($opt['ccd'] -eq 'on') { $env:LARP_CORES = 'ccd' }
+# DualSense adaptive triggers and lightbar.
+$env:LARP_DS_TRIGGERS = @{ on = '1'; off = '0'; test = '2'; presets = '3' }[$opt['ds_triggers']]
+if ($opt['ds_lightbar'] -ne 'default') { $env:LARP_DS_LIGHTBAR = $opt['ds_lightbar'] }
 
 $logs = Join-Path $here 'logs'
 New-Item -ItemType Directory -Force $env:LARP_CACHE_DIR, $env:LARP_DATA_DIR, $logs | Out-Null

@@ -318,6 +318,41 @@ fn take(src: usize, dst: *mut u8, len: usize) {
     }
 }
 
+/// `LARP_FEED_COPY=unlocked` (after bandaid; off unless set): an announcement takes its upload
+/// memory and queues its copy under the feed's lock as before, but copies the title's bytes into
+/// that memory with the lock let go. Why: bandaid found the lock held at 40 to 50 % of 2,900 to
+/// 8,200 takes a frame, the title's threads standing 14 to 30 ms a frame for it, and what it is
+/// held for is the copy.
+///
+/// What keeps it right: (1) a send must not send a copy whose bytes are not there yet: an
+/// announcement raises [`TAKING`] under the lock before it lets go and lowers it when its bytes
+/// are in; [`send`] waits, under the lock, until it is zero. (2) Of two copies of the same bytes
+/// the later queued must hold bytes at least as new: every copy's bytes are read after its own
+/// place in the queue was taken, so after every announcement queued before it began, and an
+/// announcement comes after its write. What a late read can see beyond that is a write not yet
+/// announced, whose own copy is queued later still. (With the check's model, a diagnostics
+/// build's, the bytes are taken under the lock as before.)
+fn copy_unlocked() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_FEED_COPY").is_ok_and(|v| v.trim() == "unlocked");
+        if on {
+            tracing::info!(
+                "the fed graphics heap: announcements copy their bytes with the feed's lock let go; a send waits for those \
+                 still copying (LARP_FEED_COPY=unlocked)"
+            );
+        }
+        on
+    })
+}
+
+/// Announcements that have queued copies whose bytes they are still taking ([`copy_unlocked`]):
+/// raised under the feed's lock, lowered with no lock.
+static TAKING: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Sends that stood for announcements still taking their bytes, and their microseconds.
+static STOOD: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 impl Feed {
     /// Title bytes `[from, to)` of the heap into upload memory, and their
     /// copy queued, in this one section of the feed's lock. `made`: upload
@@ -326,6 +361,60 @@ impl Feed {
     /// with the lock let go. `Err`: the range needs upload memory not yet
     /// made, and nothing was taken or queued.
     fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
+        self.queue_bytes(start, from, to, made, false).map(|_| ())
+    }
+
+    /// [`Feed::queue`]; with `late` ([`copy_unlocked`], no model), the upload memory is taken and
+    /// the copy queued but the bytes are not: the upload memory is returned for the caller to take
+    /// `[from, to)` into with the lock let go, between raising and lowering [`TAKING`].
+    fn queue_bytes(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>, late: bool) -> Result<Option<*mut u8>, Want> {
+        #[cfg(feature = "diagnostics")]
+        let late = late && self.model.is_none();
+        if late {
+            let len = (to - from) as u64;
+            let at = (from - start) as u64;
+            if let Some(last) = self.queued.last_mut()
+                && last.at + last.len == at
+                && let Some(arena) = last.arena
+                && let Some(data) = self.staging.try_extend(arena, last.offset + last.len, len)
+            {
+                last.len += len;
+                QUEUED.store(true, Ordering::Release);
+                return Ok(Some(data));
+            }
+            let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made)?;
+            self.queued.push(Queued { buffer, offset, arena, at, len });
+            QUEUED.store(true, Ordering::Release);
+            return Ok(Some(data));
+        }
+        self.queue_taken(start, from, to, made).map(|()| None)
+    }
+
+    /// `LARP_INPLACE` ([`crate::inplace`]): the copies of `[from, to)` queued from title memory where it
+    /// lies (`sources` cover it), with no bytes taken and no upload memory: each reads a buffer placed
+    /// in the section the view shows, at the copy's execution.
+    fn queue_in_place(&mut self, start: usize, from: usize, to: usize, sources: &[crate::inplace::Source]) {
+        // With the check: the model holds the bytes as they are now (the card reads them later, at least as new).
+        #[cfg(feature = "diagnostics")]
+        if let Some(model) = &mut self.model {
+            take(from, model[from - start..to - start].as_mut_ptr(), to - from);
+        }
+        for s in sources.iter().filter(|s| s.at < to && s.at + s.len as usize > from) {
+            let (lo, hi) = (from.max(s.at), to.min(s.at + s.len as usize));
+            self.queued.push(Queued {
+                buffer: s.buffer.clone(),
+                offset: s.offset + (lo - s.at) as u64,
+                arena: None,
+                at: (lo - start) as u64,
+                len: (hi - lo) as u64,
+            });
+            crate::inplace::counted_in_place((hi - lo) as u64);
+        }
+        QUEUED.store(true, Ordering::Release);
+    }
+
+    /// [`Feed::queue`] with the bytes taken here, under the lock.
+    fn queue_taken(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
         let len = (to - from) as u64;
         let at = (from - start) as u64;
         // Fast path: if this range immediately follows the last queued copy in
@@ -435,6 +524,12 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         RANGE[1].store(end as u64, Ordering::Release);
         drop(feed);
         drop(made);
+        // `LARP_INPLACE=probe` or `1`: the sections behind the heap, opened once, with the host's answers.
+        if crate::inplace::mode() != crate::inplace::Mode::Off
+            && let Some(host) = crate::host::host()
+        {
+            crate::inplace::probe_heap(&host.device, start, end);
+        }
         tracing::info!(
             "the title's graphics heap {start:#x}+{len:#x}: one buffer in the card's memory, fed from title memory at the \
              title's announcements through the copy queue; nothing compared, nothing fetched back, no guards"
@@ -516,6 +611,14 @@ pub fn written(address: usize, len: usize, event: Event) {
     if stop != 0 && (address >= stop || end <= start) {
         return;
     }
+    // `LARP_INPLACE` (off unless set): a cache write-back's or a transient release's range, if views of
+    // sections committed whole show all of it, is copied from where it lies; worked out before the
+    // feed's lock (the views' lock and the host's calls), used under it.
+    let mut in_place: Vec<crate::inplace::Source> = Vec::new();
+    let in_place_ok = stop != 0
+        && matches!(event, Event::WriteBack | Event::TransientRelease)
+        && crate::inplace::on()
+        && crate::inplace::sources(address.max(start), end.min(stop) - address.max(start), &mut in_place);
     // Where the bytes not yet queued begin, and upload memory made for the
     // range there.
     let mut at = address;
@@ -536,6 +639,24 @@ pub fn written(address: usize, len: usize, event: Event) {
         let (start, from, to) = (heap.start, at.max(heap.start), end.min(heap.end));
         // The range that wants upload memory, and where it begins.
         let mut wanted: Option<(Want, usize)> = None;
+        // `LARP_FEED_COPY=unlocked` ([`copy_unlocked`]): the pieces queued in this section whose
+        // bytes are taken after it (title address, upload memory, bytes); past four a piece is
+        // taken under the lock as before.
+        let mut late = [(0usize, std::ptr::null_mut::<u8>(), 0usize); 4];
+        let mut lates = 0;
+        let unlocked = copy_unlocked();
+        let mut queue = |feed: &mut Feed, a: usize, b: usize, made: &mut Option<Made>| -> Result<(), Want> {
+            if in_place_ok {
+                feed.queue_in_place(start, a, b, &in_place);
+                return Ok(());
+            }
+            let wants_late = unlocked && lates < late.len();
+            if let Some(data) = feed.queue_bytes(start, a, b, made, wants_late)? {
+                late[lates] = (a, data, b - a);
+                lates += 1;
+            }
+            Ok(())
+        };
         if from < to {
             // Fast path: avoid heap-allocating `outside(...)` when `[from, to)`
             // does not intersect any `cards_own` range (the common case).
@@ -545,7 +666,7 @@ pub fn written(address: usize, len: usize, event: Event) {
             };
             let mut kept = 0;
             if !overlaps_own {
-                match feed.queue(start, from, to, &mut made) {
+                match queue(&mut feed, from, to, &mut made) {
                     Ok(()) => {
                         kept = to - from;
                         count(2 * event as usize, 1);
@@ -562,7 +683,7 @@ pub fn written(address: usize, len: usize, event: Event) {
             } else {
                 let pieces = outside(from, to, &feed.cards_own);
                 for (a, b) in pieces {
-                    match feed.queue(start, a, b, &mut made) {
+                    match queue(&mut feed, a, b, &mut made) {
                         Ok(()) => {
                             kept += b - a;
                             count(2 * event as usize, 1);
@@ -590,9 +711,20 @@ pub fn written(address: usize, len: usize, event: Event) {
                 count(REFUSED + 1, (passed - kept) as u64);
             }
         }
+        let lates = lates;
+        if lates != 0 {
+            // Under the lock: a send that takes the lock after this waits for the bytes ([`send`]).
+            TAKING.fetch_add(1, Ordering::AcqRel);
+        }
         drop(feed);
         #[cfg(feature = "diagnostics")]
         count(HELD_US, held.elapsed().as_micros() as u64);
+        if lates != 0 {
+            for &(src, dst, len) in &late[..lates] {
+                take(src, dst, len);
+            }
+            TAKING.fetch_sub(1, Ordering::AcqRel);
+        }
         // Made for a range that came out otherwise: dropped unlocked.
         drop(made.take());
         let Some((want, a)) = wanted else { return };
@@ -1525,8 +1657,18 @@ pub(crate) fn report(frames: f64) {
 /// `copy_line`.)
 pub(crate) fn line(frames: f64) {
     let c: [u64; 2 * EVENTS + 6] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
+    let stood: [u64; 2] = std::array::from_fn(|i| STOOD[i].swap(0, Ordering::Relaxed));
     if !made() {
         return;
+    }
+    crate::inplace::line(frames);
+    if copy_unlocked() && frames > 0.0 {
+        tracing::info!(
+            "the fed graphics heap (LARP_FEED_COPY=unlocked), a frame: sends that stood for bytes still being copied {:.2}, \
+             {:.3} ms",
+            stood[0] as f64 / frames,
+            stood[1] as f64 / 1e3 / frames
+        );
     }
     let n = |v: u64| v as f64 / frames;
     let mb = |v: u64| v as f64 / 1e6 / frames;
@@ -1659,6 +1801,23 @@ pub(crate) fn queued() -> bool {
 pub(crate) fn send(host: &crate::host::Host, number: u64) {
     let (queued, buffer) = {
         let mut feed = feed();
+        // `LARP_FEED_COPY=unlocked`: the copies queued so far all have their bytes before they go.
+        // No announcement raises the count while the lock is held here; each lowers it with no
+        // lock, after a copy of at most a few pages.
+        if TAKING.load(Ordering::Acquire) != 0 {
+            let began = std::time::Instant::now();
+            let mut spins = 0u32;
+            while TAKING.load(Ordering::Acquire) != 0 {
+                spins += 1;
+                if spins < 64 {
+                    std::hint::spin_loop();
+                } else {
+                    std::thread::yield_now();
+                }
+            }
+            STOOD[0].fetch_add(1, Ordering::Relaxed);
+            STOOD[1].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+        }
         QUEUED.store(false, Ordering::Release);
         let queued = std::mem::take(&mut feed.queued);
         for q in &queued {

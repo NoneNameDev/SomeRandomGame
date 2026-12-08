@@ -438,6 +438,124 @@ pub(crate) struct State {
     /// the copy, the address and bytes asked): a draw that records nothing
     /// again still notes its use of each ([`crate::shadow::Shadow::used_by`]).
     input_copies: Vec<(bool, std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
+    /// The fixed-function state the host list has from our sends
+    /// (`LARP_HOST_DEDUPE`, [`HostFixed`]).
+    fixed: HostFixed,
+}
+
+/// From bandaid (dsvk/bandaid, GPL-3.0; `LARP_HOST_DEDUPE=1`): the
+/// fixed-function state the host list ([`HostList::id`]) has from the
+/// translation's sends, so a set call the list has already is not sent again.
+/// Nothing is known at another list, after [`HostFixed::forget`] (a new host
+/// list after a cut, a pass of the layer's or foreign code that set its own
+/// state: `State::set_again`) and at the state's clear.
+#[derive(Default)]
+struct HostFixed {
+    list: u64,
+    topology: Option<i32>,
+    viewports: Option<Vec<[u32; 6]>>,
+    scissors: Option<Vec<[i32; 4]>>,
+    blend: Option<Option<[u32; 4]>>,
+    stencil: Option<u32>,
+    depth_bounds: Option<[u32; 2]>,
+}
+
+impl HostFixed {
+    /// Whether set calls the host list has already are left out
+    /// (`LARP_HOST_DEDUPE=1`), read once.
+    fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            let on = std::env::var("LARP_HOST_DEDUPE").is_ok_and(|v| v.trim() == "1");
+            if on {
+                tracing::info!(
+                    "host lists: topology, viewports, scissors, blend factor, stencil reference and depth bounds are \
+                     sent only when the host list has other ones (LARP_HOST_DEDUPE=1)"
+                );
+            }
+            on
+        })
+    }
+
+    fn forget(&mut self) {
+        let list = self.list;
+        *self = HostFixed { list, ..Default::default() };
+    }
+
+    #[inline]
+    fn at(&mut self, list: &HostList) -> &mut Self {
+        let id = list.id();
+        if self.list != id {
+            self.forget();
+            self.list = id;
+        }
+        self
+    }
+
+    /// Whether to send: always with dedupe off; else when the list has another.
+    #[inline]
+    fn send(same: bool) -> bool {
+        !(same && Self::on())
+    }
+
+    fn topology(&mut self, list: &HostList, host: i32) {
+        let f = self.at(list);
+        if Self::send(f.topology == Some(host)) {
+            f.topology = Some(host);
+            // SAFETY: an open list.
+            unsafe { list.list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(host)) };
+        }
+    }
+
+    fn viewports(&mut self, list: &HostList, v: &[D3D12_VIEWPORT]) {
+        let bits = |v: &D3D12_VIEWPORT| [v.TopLeftX, v.TopLeftY, v.Width, v.Height, v.MinDepth, v.MaxDepth].map(f32::to_bits);
+        let f = self.at(list);
+        let same = f.viewports.as_ref().is_some_and(|had| had.len() == v.len() && had.iter().zip(v).all(|(h, v)| *h == bits(v)));
+        if Self::send(same) {
+            let had = f.viewports.get_or_insert_with(Vec::new);
+            had.clear();
+            had.extend(v.iter().map(bits));
+            viewports(list, v);
+        }
+    }
+
+    fn scissors(&mut self, list: &HostList, r: &[RECT]) {
+        let words = |r: &RECT| [r.left, r.top, r.right, r.bottom];
+        let f = self.at(list);
+        let same = f.scissors.as_ref().is_some_and(|had| had.len() == r.len() && had.iter().zip(r).all(|(h, r)| *h == words(r)));
+        if Self::send(same) {
+            let had = f.scissors.get_or_insert_with(Vec::new);
+            had.clear();
+            had.extend(r.iter().map(words));
+            scissors(list, r);
+        }
+    }
+
+    fn blend(&mut self, list: &HostList, factor: Option<&[f32; 4]>) {
+        let bits = factor.map(|f| f.map(f32::to_bits));
+        let f = self.at(list);
+        if Self::send(f.blend == Some(bits)) {
+            f.blend = Some(bits);
+            blend_factor(list, factor);
+        }
+    }
+
+    fn stencil(&mut self, list: &HostList, reference: u32) {
+        let f = self.at(list);
+        if Self::send(f.stencil == Some(reference)) {
+            f.stencil = Some(reference);
+            stencil_ref(list, reference);
+        }
+    }
+
+    fn depth_bounds(&mut self, list: &HostList, min: f32, max: f32) {
+        let bits = [min.to_bits(), max.to_bits()];
+        let f = self.at(list);
+        if Self::send(f.depth_bounds == Some(bits)) {
+            f.depth_bounds = Some(bits);
+            depth_bounds(list, min, max);
+        }
+    }
 }
 
 /// What a recording of the vertex buffers or the index buffer on a host list
@@ -1566,6 +1684,46 @@ pub(crate) static HEAP_SWEEP_FOUND: [AtomicU64; 5] = [const { AtomicU64::new(0) 
 #[cfg(feature = "diagnostics")]
 const SWEEP_PASSES: usize = 16;
 
+/// `LARP_HEAP_LOOKS=lean` (after bandaid; off unless set): the heap pass looks at a slot when something
+/// names it, and "written" is one of the names (`HostHeap::note_buffer` puts the slot among the changed).
+/// But the pass's own making of a slot (`HostHeap::mirror`) writes it too, so every slot the pass makes
+/// was named again and looked at again by the next pass, which found it made and its pick as it was:
+/// about half of all looks, bandaid counted. Lean: a slot the pass's own making writes is not put among
+/// the changed. Whatever changes it later (the title writes the slot again, a release ends its view,
+/// the host copies of its memory change) names it as before.
+pub(crate) fn looks_lean() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_HEAP_LOOKS").is_ok_and(|v| v.trim() == "lean");
+        if on {
+            tracing::info!("heap pass: a slot the pass itself makes is not looked at again by the next pass (LARP_HEAP_LOOKS=lean)");
+        }
+        on
+    })
+}
+
+thread_local! {
+    /// With [`looks_lean`]: the host heap (its address) and the title slot, plus one, that the heap pass on
+    /// this thread is looking at now; (0, 0) outside the pass's looks.
+    static PASS_MAKING: std::cell::Cell<(usize, u32)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// Whether the heap pass on this thread is looking at slot `index` of host heap `heap` (its address)
+/// now, with [`looks_lean`] on (`HostHeap::note_buffer`).
+#[inline]
+pub(crate) fn pass_making(heap: usize, index: u32) -> bool {
+    PASS_MAKING.get() == (heap, index.wrapping_add(1))
+}
+
+/// Clears [`PASS_MAKING`] when the pass's looks end, however they end.
+struct PassMakingEnd;
+
+impl Drop for PassMakingEnd {
+    fn drop(&mut self) {
+        PASS_MAKING.set((0, 0));
+    }
+}
+
 /// What the pass over the buffer views shaders pick by index
 /// ([`State::heap_buffers`]) keeps of a title slot from pass to pass.
 struct Picked {
@@ -2043,7 +2201,9 @@ impl State {
             input_vertex,
             input_index,
             input_copies,
+            fixed,
         } = self;
+        fixed.forget();
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
         }
@@ -2152,11 +2312,8 @@ impl State {
             }
             t => t,
         };
-        // SAFETY: an open list.
-        unsafe {
-            list.list
-                .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(host as i32))
-        };
+        // Sent unless the host list has it (`LARP_HOST_DEDUPE`).
+        self.fixed.topology(list, host as i32);
     }
 
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
@@ -2491,28 +2648,29 @@ impl State {
     pub(crate) fn set_viewports(&mut self, list: &HostList, viewports: &[D3D12_VIEWPORT]) {
         self.viewports.clear();
         self.viewports.extend_from_slice(viewports);
-        crate::draw::viewports(list, viewports);
+        // Sent unless the host list has them (`LARP_HOST_DEDUPE`); the same below.
+        self.fixed.viewports(list, viewports);
     }
 
     pub(crate) fn set_scissors(&mut self, list: &HostList, rects: &[RECT]) {
         self.scissors.clear();
         self.scissors.extend_from_slice(rects);
-        crate::draw::scissors(list, rects);
+        self.fixed.scissors(list, rects);
     }
 
     pub(crate) fn set_blend_factor(&mut self, list: &HostList, factor: Option<&[f32; 4]>) {
         self.blend = factor.copied();
-        crate::draw::blend_factor(list, factor);
+        self.fixed.blend(list, factor);
     }
 
     pub(crate) fn set_stencil_ref(&mut self, list: &HostList, reference: u32) {
         self.stencil = Some(reference);
-        crate::draw::stencil_ref(list, reference);
+        self.fixed.stencil(list, reference);
     }
 
     pub(crate) fn set_depth_bounds(&mut self, list: &HostList, min: f32, max: f32) {
         self.depth_bounds = Some([min, max]);
-        crate::draw::depth_bounds(list, min, max);
+        self.fixed.depth_bounds(list, min, max);
     }
 
     /// Work of the layer's recorded on the host list set its own compute root signature and
@@ -2551,6 +2709,8 @@ impl State {
     /// The host list has none of the state the title set: the pipeline, root
     /// signatures and heaps are set by the next bind, the rest here.
     fn set_again(&mut self, list: &HostList) {
+        // The host list has none of what was sent before.
+        self.fixed.forget();
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
@@ -3427,12 +3587,12 @@ impl State {
         {
             return Some(self.heap_tables[0].2);
         }
-        let heap = self
+        let (object, heap) = self
             .heaps
             .iter()
             .filter(|&&h| h != 0)
-            .map(|&h| crate::descriptor::heap(h as This))
-            .find(|h| !h.samplers())?;
+            .map(|&h| (h, crate::descriptor::heap(h as This)))
+            .find(|(_, h)| !h.samplers())?;
         let host = heap.host()?;
         let gpu = host.strides_gpu()?;
         let asked = (id, self.heaps, gpu);
@@ -3441,13 +3601,18 @@ impl State {
         }
         self.heap_tables[0] = asked;
         // One key per list, as textures have: no title resource is there.
-        const ONCE: usize = usize::MAX - 0x5e;
+        const ONCE: usize = crate::heapahead::ASKED;
         if !list.first_use(ONCE) {
             return Some(gpu);
         }
         // The list may outlive the title's heap object, which owns the table.
         if let Some(buffer) = host.strides_buffer() {
             list.keep(buffer);
+        }
+        // `crate::heapahead` (`LARP_HEAP_AHEAD_PASS=1`): the frame's pass was made ahead of the frame into a
+        // list of its own, which is sent before the first list that asked here.
+        if crate::heapahead::serves(object as usize) {
+            return Some(gpu);
         }
         // The pass itself once per frame: per list it ran up to 51 times a
         // frame over 81,000 views and 4,100 host copies, 18 s of every
@@ -3459,6 +3624,15 @@ impl State {
         if FRAME.swap(frame, Ordering::Relaxed) == frame {
             return Some(gpu);
         }
+        Self::heap_pass(heap, host, list);
+        Some(gpu)
+    }
+
+    /// The pass of [`State::heap_buffers`] over the buffer views of `heap` (its host side `host`): what
+    /// it asks to be brought up to date hangs on `list`, to be done when that is submitted. Inside the
+    /// first list of a frame that asks, or ahead of the frame in a list of its own (`crate::heapahead`).
+    pub(crate) fn heap_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::host::HostHeap, list: &HostList) {
+        let frame = crate::frame::current();
         let started = std::time::Instant::now();
         // Diagnostics: the pass is a phase of its own (`crate::vmcalls`).
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::HeapPass);
@@ -3551,7 +3725,12 @@ impl State {
         // it is named below.
         static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let mut alive = !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
+        let lean = looks_lean().then_some(std::ptr::from_ref(host) as usize);
+        let _not_making = PassMakingEnd;
         for (n, &index) in slots.iter().enumerate() {
+            if let Some(host_key) = lean {
+                PASS_MAKING.set((host_key, index.wrapping_add(1)));
+            }
             // For a slot of the sweep's share: whether the title wrote it
             // since the pass began, and the counts now. Taken before the
             // look, which may make a copy itself.
@@ -3649,6 +3828,7 @@ impl State {
                 picks.put(index, now);
             }
         }
+        drop(_not_making);
         // Per host copy, the span its picked views cover ([`Picks`]' own).
         let views = picks.views;
         let spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> = picks
@@ -3702,7 +3882,6 @@ impl State {
                 "buffer views picked by index: those of the heap made ready"
             );
         }
-        Some(gpu)
     }
 
     /// For the frame listing, after a dropped dispatch's line: its group

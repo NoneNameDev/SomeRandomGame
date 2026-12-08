@@ -40,6 +40,10 @@
 //!   is not a Windows thread: it takes its creator's mask (Linux), which is
 //!   all of the process's processors unless a bound thread created it. A host
 //!   whose cores are all alike to the process binds nothing.
+//! - `ccd`: as `fast`, within the better cores under one third-level cache
+//!   (on a processor of two chiplets, the first chiplet's): a frame's threads
+//!   share that cache and hand work over without crossing chiplets, on fewer
+//!   cores. Off unless asked: whether it wins depends on the processor.
 //! - `title`: the process is not bound, and a mask of console processors is
 //!   translated: each console processor is one host core, taken in the
 //!   host's order, and the thread may run on every hardware thread of the
@@ -194,13 +198,24 @@ fn better() -> Option<u64> {
         .collect();
     let largest = caches.iter().map(|cache| cache.0).max();
     let under = caches.iter().filter(|cache| Some(cache.0) == largest).fold(0, |all, cache| all | cache.1);
-    Some(if under & fast != 0 { under & fast } else { fast })
+    let better = if under & fast != 0 { under & fast } else { fast };
+    if mode() != Mode::Ccd {
+        return Some(better);
+    }
+    // `LARP_CORES=ccd`: of those, the ones under one third-level cache alone, the one over the
+    // lowest of them (on a processor of two chiplets, as a Ryzen 9, the first chiplet's cores).
+    // Threads that hand each other a frame's work then share that cache and do not cross between
+    // chiplets; the price is fewer cores for them.
+    let first = better & better.wrapping_neg();
+    Some(caches.iter().find(|cache| cache.1 & first != 0).map_or(better, |cache| cache.1 & better))
 }
 
 /// What `LARP_CORES` asks for (the module's text).
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
     Fast,
+    /// As [`Mode::Fast`], within one third-level cache ([`better`]).
+    Ccd,
     Title,
     Free,
 }
@@ -213,8 +228,9 @@ fn mode() -> Mode {
             Ok("title") => Mode::Title,
             Ok("free") => Mode::Free,
             Ok("fast") | Err(_) => Mode::Fast,
+            Ok("ccd") => Mode::Ccd,
             Ok(other) => {
-                tracing::warn!("thread placement: LARP_CORES={other} is none of fast, title and free; fast is used");
+                tracing::warn!("thread placement: LARP_CORES={other} is none of fast, ccd, title and free; fast is used");
                 Mode::Fast
             }
         };
@@ -242,7 +258,7 @@ pub fn start() {
 /// otherwise none, and nothing is bound.
 fn bound_to() -> Option<usize> {
     static BOUND: OnceLock<Option<usize>> = OnceLock::new();
-    *BOUND.get_or_init(|| if mode() == Mode::Fast { chosen() } else { None })
+    *BOUND.get_or_init(|| if matches!(mode(), Mode::Fast | Mode::Ccd) { chosen() } else { None })
 }
 
 fn chosen() -> Option<usize> {

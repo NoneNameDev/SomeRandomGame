@@ -17,6 +17,12 @@ $OptionDefaults = [ordered]@{
     dsp_convolution = 'on'
     vec_loads       = 'off'
     mnk             = 'on'
+    cpu_tweaks      = 'on'
+    frame_tweaks    = 'on'
+    inplace         = 'on'
+    ccd             = 'off'
+    ds_triggers     = 'on'
+    ds_lightbar     = 'default'
     licenses        = 'all'
 }
 # The output sizes the game has a display mode for: what the program's LARP_RESOLUTION takes.
@@ -93,6 +99,20 @@ function Read-Options([string]$Ini) {
     }
     if ($opt['mnk'] -notin 'on', 'off') {
         throw "${Ini}: mnk is on or off, not $($opt['mnk'])"
+    }
+    if ($opt['cpu_tweaks'] -notin 'on', 'off') {
+        throw "${Ini}: cpu_tweaks is on or off, not $($opt['cpu_tweaks'])"
+    }
+    foreach ($k in 'frame_tweaks', 'inplace', 'ccd') {
+        if ($opt[$k] -notin 'on', 'off') {
+            throw "${Ini}: $k is on or off, not $($opt[$k])"
+        }
+    }
+    if ($opt['ds_triggers'] -notin 'on', 'off', 'test', 'presets') {
+        throw "${Ini}: ds_triggers is on, off, test or presets, not $($opt['ds_triggers'])"
+    }
+    if ($opt['ds_lightbar'] -notmatch '^(default|off|red|amber|magenta|white|#?[0-9a-f]{6})$') {
+        throw "${Ini}: ds_lightbar is default, off, red, amber, magenta, white or a colour as #f330d9, not $($opt['ds_lightbar'])"
     }
     $null = Get-OwnedAddons $opt['licenses'] $Ini
     $opt

@@ -194,19 +194,36 @@ pub fn use_console_timers() {
         PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE,
         ProcessPowerThrottling, SetProcessInformation,
     };
+    // From bandaid (dsvk/bandaid, GPL-3.0): `LARP_QOS=high` also opts the
+    // process out of the system's throttling of its execution speed, which is
+    // how a process tags itself High quality of service whatever its window's
+    // state (a window only visible is Medium, a covered one Low).
+    let qos = std::env::var("LARP_QOS").is_ok_and(|v| v.trim().eq_ignore_ascii_case("high"));
     let keep = PROCESS_POWER_THROTTLING_STATE {
         Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-        ControlMask: PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+        ControlMask: PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION
+            | if qos { windows_sys::Win32::System::Threading::PROCESS_POWER_THROTTLING_EXECUTION_SPEED } else { 0 },
         StateMask: 0,
     };
+    // From bandaid: `LARP_NO_BOOST=1` turns the system's dynamic priority
+    // boosts off for the process, so a thread woken from a wait does not jump
+    // ahead of the frame's threads for a moment.
+    let no_boost = std::env::var("LARP_NO_BOOST").is_ok_and(|v| v.trim() == "1");
     // SAFETY: plain process settings; `keep` outlives the call.
     unsafe {
-        SetProcessInformation(
+        let set = SetProcessInformation(
             GetCurrentProcess(),
             ProcessPowerThrottling,
             (&raw const keep).cast(),
             size_of_val(&keep) as u32,
         );
+        if qos {
+            tracing::info!(ok = set != 0, "process: High quality of service, no execution speed throttling (LARP_QOS=high)");
+        }
+        if no_boost {
+            let ok = windows_sys::Win32::System::Threading::SetProcessPriorityBoost(GetCurrentProcess(), 1) != 0;
+            tracing::info!(ok, "process: the system's dynamic priority boosts are off (LARP_NO_BOOST=1)");
+        }
         timeBeginPeriod(1);
     }
 }

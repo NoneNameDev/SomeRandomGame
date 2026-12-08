@@ -1143,7 +1143,10 @@ fn with_unpacked_source<R>(
 /// `tables`, else zlib. Returns the bytes it produced.
 fn unpack(request: &Request, bc: u8, tables: Option<&Tables>, source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     match tables {
-        Some(tables) => stats::timed(Phase::Unpack, || bcpack::decode(bc, source, out, tables))
+        Some(tables) => stats::timed(Phase::Unpack, || match fast_bcpack() {
+            Some(fast) => larp_formats::bcpack_fast::decode(bc, source, out, fast),
+            None => bcpack::decode(bc, source, out, tables),
+        })
             .map(|()| out.len())
             .map_err(|e| fail(request, INVALID_DATA, &e.to_string())),
         None => inflate(source, out).map_err(|hr| fail(request, hr, "zlib")),
@@ -1159,6 +1162,91 @@ fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
 }
 
 fn inflate_into(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+    match inflate_mode() {
+        InflateMode::ZlibRs => inflate_zlib(source, out),
+        InflateMode::Libdeflate => inflate_libdeflate(source, out),
+        InflateMode::Check => {
+            let r = inflate_zlib(source, out);
+            thread_local! {
+                static OTHER: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+            }
+            OTHER.with_borrow_mut(|other| {
+                other.clear();
+                other.resize(out.len(), 0);
+                let s = inflate_libdeflate(source, other);
+                let same = match (&r, &s) {
+                    (Ok(n), Ok(m)) => n == m && out[..*n] == other[..*m],
+                    (Err(_), Err(_)) => true,
+                    _ => false,
+                };
+                static SAID: AtomicU32 = AtomicU32::new(0);
+                if !same && SAID.fetch_add(1, Ordering::Relaxed) < 8 {
+                    tracing::error!(
+                        source = source.len(),
+                        room = out.len(),
+                        zlib_rs = ?r,
+                        libdeflate = ?s,
+                        "dstorage (LARP_INFLATE=check): libdeflate and zlib_rs inflate a stream differently (the first 8 said)"
+                    );
+                }
+            });
+            r
+        }
+    }
+}
+
+/// From bandaid (dsvk/bandaid, GPL-3.0): how zlib streams are inflated
+/// (`LARP_INFLATE`, read once): `libdeflate` (libdeflate 1.27, whole-buffer,
+/// one decompressor a thread), `check` (both, zlib_rs's bytes given and the
+/// two compared exactly: DEFLATE is exact, any difference is an error), else
+/// zlib_rs. The answers are the same: the stream must end within the buffer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InflateMode {
+    ZlibRs,
+    Libdeflate,
+    Check,
+}
+
+fn inflate_mode() -> InflateMode {
+    static MODE: OnceLock<InflateMode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let m = match std::env::var("LARP_INFLATE").as_deref().map(str::trim) {
+            Ok("libdeflate") => InflateMode::Libdeflate,
+            Ok("check") => InflateMode::Check,
+            _ => InflateMode::ZlibRs,
+        };
+        if m != InflateMode::ZlibRs {
+            tracing::info!(
+                mode = if m == InflateMode::Libdeflate { "libdeflate" } else { "check" },
+                "dstorage: zlib streams inflated with libdeflate 1.27 (LARP_INFLATE)"
+            );
+        }
+        m
+    })
+}
+
+/// libdeflate, one decompressor a thread: as [`inflate_zlib`] answers.
+fn inflate_libdeflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+    thread_local! {
+        static D: std::cell::RefCell<Option<larp_deflate::Decompressor>> = const { std::cell::RefCell::new(None) };
+    }
+    D.with_borrow_mut(|d| {
+        if d.is_none() {
+            *d = larp_deflate::Decompressor::new();
+        }
+        let Some(d) = d.as_mut() else {
+            tracing::debug!("dstorage: libdeflate: no decompressor");
+            return Err(INVALID_DATA);
+        };
+        d.zlib(source, out).map_err(|e| {
+            tracing::debug!(result = e.0, "dstorage: zlib stream (libdeflate)");
+            INVALID_DATA
+        })
+    })
+}
+
+/// zlib_rs, one state a thread.
+fn inflate_zlib(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     thread_local! {
         static INFLATE: std::cell::RefCell<zlib_rs::Inflate> =
             std::cell::RefCell::new(zlib_rs::Inflate::new(true, 15));
@@ -1218,6 +1306,36 @@ fn bcpack_tables() -> Result<&'static Tables, HRESULT> {
             Err(E_NOTIMPL)
         }
     }
+}
+
+/// From bandaid (dsvk/bandaid, GPL-3.0; `LARP_BCPACK_AVX2=1`): BCPack decoded
+/// by `larp_formats::bcpack_fast`, whose lanes run on AVX2 where the processor
+/// has them (else its scalar lanes) and whose output is `bcpack`'s byte for
+/// byte (its tests); the decoded-result store keeps `bcpack`'s identity. Its
+/// tables, read once; none with the switch off or if they do not parse.
+fn fast_bcpack() -> Option<&'static larp_formats::bcpack_fast::Tables> {
+    static TABLES: OnceLock<Option<larp_formats::bcpack_fast::Tables>> = OnceLock::new();
+    TABLES
+        .get_or_init(|| {
+            if !std::env::var("LARP_BCPACK_AVX2").is_ok_and(|v| v.trim() == "1") {
+                return None;
+            }
+            let avx2 = std::is_x86_feature_detected!("avx2");
+            match larp_formats::bcpack_fast::Tables::builtin() {
+                Ok(t) => {
+                    tracing::info!(
+                        lanes = if avx2 { "AVX2" } else { "scalar (no AVX2 on this processor)" },
+                        "dstorage: BCPack decoded by the fast copy of the decoder (LARP_BCPACK_AVX2=1)"
+                    );
+                    Some(t)
+                }
+                Err(e) => {
+                    tracing::warn!("dstorage: LARP_BCPACK_AVX2=1, but its tables do not parse ({e}): the usual decoder");
+                    None
+                }
+            }
+        })
+        .as_ref()
 }
 
 /// The tables larp ships with.

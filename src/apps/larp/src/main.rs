@@ -130,6 +130,16 @@ enum Command {
     /// (`larp-gpu` `nvprofile.rs`). Exit code 0 set, 1 failed, 2 needs
     /// administrator rights, 3 nothing to do here.
     Nvprofile,
+    /// Probe host GPU Vulkan 1.3 extensions (GPL, ShaderObject, DescriptorBuffer,
+    /// BDA, SubgroupSizeControl) and benchmark live SPIR-V 1.6 compute compilation.
+    VkProbe {
+        /// Number of distinct SPIR-V 1.6 compute shaders to compile.
+        #[arg(long, default_value_t = 32)]
+        shaders: u32,
+        /// Dependent ALU instructions per shader.
+        #[arg(long, default_value_t = 512)]
+        ops: u32,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -192,6 +202,12 @@ fn main() -> Result<()> {
         } => run::run(&exe, unimplemented, strict, execute, console, stream_budget, card_budget, &title_args),
         Command::Config => show_config(),
         Command::Nvprofile => std::process::exit(larp_hle::nvprofile::command()),
+        Command::VkProbe { shaders, ops } => {
+            let report = larp_shader::emit::vk_probe::run_probe(shaders, ops)
+                .map_err(anyhow::Error::msg)?;
+            print!("{report}");
+            Ok(())
+        }
     }
 }
 

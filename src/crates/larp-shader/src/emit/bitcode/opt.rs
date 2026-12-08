@@ -69,12 +69,16 @@ pub const FIRST: u32 = 32;
 /// Reads of the host's own tables made alike in blocks none of which is
 /// above the others, made once in the nearest block above them all.
 pub const HOIST: u32 = 128;
+/// Loop-invariant code motion: pure instructions (excluding division) and
+/// fixed reads inside natural loops whose operands are defined outside the
+/// loop are hoisted into the loop's preheader.
+pub const LICM: u32 = 256;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | HOIST;
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | HOIST | LICM;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST;
 /// The passes when `LARP_SHADER_OPT` is unset: every exact pass including [`HOIST`]
-/// (`LARP_SHADER_OPT=127` disables [`HOIST`] for A/B testing).
+/// and [`LICM`] (`LARP_SHADER_OPT=255` disables [`LICM`] for A/B testing).
 pub const DEFAULT: u32 = ALL;
 
 /// What the instructions a module writes use, of the features a shader
@@ -255,6 +259,11 @@ impl Module {
         // The reads made once above their blocks, and what they made alike
         // (the handles and bounds of a slot) merged again.
         if passes & HOIST != 0 && self.hoist_table_reads() {
+            rounds(self);
+        }
+        // Loop-invariant pure computations and fixed reads moved out of natural
+        // loops into their preheaders, then merged with surrounding code.
+        if passes & LICM != 0 && self.hoist_loop_invariants(passes) {
             rounds(self);
         }
         if passes & DEAD != 0 {
@@ -517,19 +526,67 @@ impl Module {
                         Bin::Add | Bin::Sub | Bin::Or | Bin::Xor | Bin::Shl | Bin::LShr | Bin::AShr,
                         _,
                         Some(0),
-                    ) => Some(a),
-                    (Bin::Add | Bin::Or | Bin::Xor, Some(0), _) => Some(b),
-                    (Bin::Mul | Bin::UDiv, _, Some(1)) => Some(a),
-                    (Bin::Mul, Some(1), _) => Some(b),
-                    (Bin::Mul | Bin::And, _, Some(0)) => Some(b),
-                    (Bin::Mul | Bin::And, Some(0), _) => Some(a),
-                    (Bin::And, _, Some(m)) if m == all => Some(a),
-                    (Bin::And, Some(m), _) if m == all => Some(b),
-                    (Bin::Or, _, Some(m)) if m == all => Some(b),
-                    (Bin::Or, Some(m), _) if m == all => Some(a),
-                    (Bin::And | Bin::Or, _, _) if a == b => Some(a),
-                    _ => None,
+                    ) => return Some(a),
+                    (Bin::Add | Bin::Or | Bin::Xor, Some(0), _) => return Some(b),
+                    (Bin::Mul | Bin::UDiv, _, Some(1)) => return Some(a),
+                    (Bin::Mul, Some(1), _) => return Some(b),
+                    (Bin::Mul | Bin::And, _, Some(0)) => return Some(b),
+                    (Bin::Mul | Bin::And, Some(0), _) => return Some(a),
+                    (Bin::And, _, Some(m)) if m == all => return Some(a),
+                    (Bin::And, Some(m), _) if m == all => return Some(b),
+                    (Bin::Or, _, Some(m)) if m == all => return Some(b),
+                    (Bin::Or, Some(m), _) if m == all => return Some(a),
+                    (Bin::And | Bin::Or, _, _) if a == b => return Some(a),
+                    (Bin::Sub | Bin::Xor, _, _) if a == b => return Some(self.k(ty, bits, 0)),
+                    _ => {}
                 }
+                // Constant reassociation for wrapping integer associative ops and chained shifts:
+                // `(x op k1) op k2 -> x op (k1 op k2)` (and commutative left-constant form).
+                if matches!(op, Bin::Add | Bin::And | Bin::Or | Bin::Xor) {
+                    let (var, k2) = match (ka, kb) {
+                        (None, Some(k2)) => (a, k2),
+                        (Some(k2), None) => (b, k2),
+                        _ => return None,
+                    };
+                    if let V::Inst(j) = var
+                        && let Op::Bin(op2, x, y) = self.insts[j as usize].op
+                        && op2 == op
+                    {
+                        let inner = match (self.int_k(x), self.int_k(y)) {
+                            (None, Some((_, k1))) => Some((x, k1)),
+                            (Some((_, k1)), None) => Some((y, k1)),
+                            _ => None,
+                        };
+                        if let Some((base, k1)) = inner {
+                            let combined = match op {
+                                Bin::Add => k1.wrapping_add(k2),
+                                Bin::And => k1 & k2,
+                                Bin::Or => k1 | k2,
+                                Bin::Xor => k1 ^ k2,
+                                _ => unreachable!(),
+                            } & all;
+                            let kc = self.k(ty, bits, combined);
+                            self.insts[i as usize].op = Op::Bin(op, base, kc);
+                            *changed = true;
+                            return None;
+                        }
+                    }
+                } else if matches!(op, Bin::Shl | Bin::LShr)
+                    && let (V::Inst(j), Some(k2)) = (a, kb)
+                    && let Op::Bin(op2, base, s1) = self.insts[j as usize].op
+                    && op2 == op
+                    && let Some((_, k1)) = self.int_k(s1)
+                {
+                    let total = k1.saturating_add(k2);
+                    if total >= u64::from(bits) {
+                        return Some(self.k(ty, bits, 0));
+                    }
+                    let kc = self.k(ty, bits, total);
+                    self.insts[i as usize].op = Op::Bin(op, base, kc);
+                    *changed = true;
+                    return None;
+                }
+                None
             }
             Op::Cmp(p, a, b) if p <= pred::TRUE => {
                 // Two float constants compare one way (`v_mul_legacy` asks
@@ -582,10 +639,19 @@ impl Module {
                 if p == pred::NE
                     && self.int_k(b).is_some_and(|k| k.1 == 0)
                     && let V::Inst(z) = a
-                    && let Op::Cast(Cast::ZExt, x) = self.insts[z as usize].op
-                    && self.type_of(x) == ty
                 {
-                    return Some(x);
+                    match self.insts[z as usize].op {
+                        Op::Cast(Cast::ZExt, x) if self.type_of(x) == ty => return Some(x),
+                        // `select(c, nonzero, 0) != 0` is `c` (GFX10 `v_cndmask_b32` test).
+                        Op::Select(c, t, f)
+                            if self.type_of(c) == ty
+                                && self.int_k(t).is_some_and(|k| k.1 != 0)
+                                && self.int_k(f).is_some_and(|k| k.1 == 0) =>
+                        {
+                            return Some(c);
+                        }
+                        _ => {}
+                    }
                 }
                 None
             }
@@ -1214,6 +1280,165 @@ impl Module {
         c
     }
 
+    /// [`LICM`]: hoists loop-invariant pure instructions (excluding division)
+    /// and fixed reads (`SLOT_TABLES`/`SLOT_SHIFTS`/`SLOT_STRIDES`, or any
+    /// buffer read in a read-only shader) out of natural loops into their
+    /// unconditional preheaders. Processes inner loops before outer loops so
+    /// invariant chains hoist all the way out of nested loops.
+    fn hoist_loop_invariants(&mut self, passes: u32) -> bool {
+        if self.blocks.is_empty() {
+            return false;
+        }
+        let effects = self.effects();
+        let tree = self.dominator_tree();
+        let n = self.blocks.len();
+        let every_fixed = (passes & FIXED != 0).then(|| !self.stores_to_buffers());
+
+        // Immediate dominator parent array from `tree.children`.
+        let mut idom = vec![usize::MAX; n];
+        idom[0] = 0;
+        for &b in &tree.order {
+            for &c in &tree.children[b] {
+                idom[c] = b;
+            }
+        }
+        let dominates = |a: usize, mut b: usize| -> bool {
+            if idom[a] == usize::MAX || idom[b] == usize::MAX {
+                return false;
+            }
+            loop {
+                if b == a {
+                    return true;
+                }
+                if b == 0 {
+                    return false;
+                }
+                b = idom[b];
+            }
+        };
+
+        // Discover natural loops by back-edges `latch -> header` where `header` dominates `latch`.
+        let mut loops_by_header: HashMap<usize, Vec<usize>> = HashMap::new();
+        for &latch in &tree.order {
+            for &succ in successors(self.blocks[latch].term).iter() {
+                if dominates(succ, latch) {
+                    loops_by_header.entry(succ).or_default().push(latch);
+                }
+            }
+        }
+        if loops_by_header.is_empty() {
+            return false;
+        }
+
+        // Build each natural loop's block set and find a clean single preheader.
+        struct NaturalLoop {
+            header: usize,
+            preheader: usize,
+            blocks: Vec<usize>,
+            in_loop: Vec<bool>,
+        }
+        let mut loops: Vec<NaturalLoop> = Vec::new();
+        for (header, latches) in loops_by_header {
+            let mut in_loop = vec![false; n];
+            in_loop[header] = true;
+            let mut stack = Vec::new();
+            for latch in latches {
+                if !in_loop[latch] {
+                    in_loop[latch] = true;
+                    stack.push(latch);
+                }
+            }
+            while let Some(b) = stack.pop() {
+                for &p in &tree.preds[b] {
+                    if !in_loop[p] {
+                        in_loop[p] = true;
+                        stack.push(p);
+                    }
+                }
+            }
+            // Find unique outside predecessor of `header` with unconditional `Term::Br(header)`.
+            let mut outside_preds = tree.preds[header].iter().copied().filter(|&p| !in_loop[p]);
+            let Some(preheader) = outside_preds.next() else {
+                continue;
+            };
+            if outside_preds.next().is_some() {
+                continue;
+            }
+            if !matches!(self.blocks[preheader].term, Some(Term::Br(target)) if target == header) {
+                continue;
+            }
+            let blocks: Vec<usize> = tree
+                .order
+                .iter()
+                .copied()
+                .filter(|&b| in_loop[b])
+                .collect();
+            loops.push(NaturalLoop {
+                header,
+                preheader,
+                blocks,
+                in_loop,
+            });
+        }
+        if loops.is_empty() {
+            return false;
+        }
+
+        // Inner loops first (smaller block count, deterministic tie-break on header).
+        loops.sort_by_key(|l| (l.blocks.len(), l.header));
+
+        let mut block_of = vec![usize::MAX; self.insts.len()];
+        for &b in &tree.order {
+            for &i in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
+                block_of[i as usize] = b;
+            }
+        }
+
+        let mut any_moved = false;
+        for lp in &loops {
+            let mut round_moved = true;
+            while round_moved {
+                round_moved = false;
+                for &b in &lp.blocks {
+                    let body = std::mem::take(&mut self.blocks[b].body);
+                    let mut kept = Vec::with_capacity(body.len());
+                    for i in body {
+                        let movable = match &self.insts[i as usize].op {
+                            Op::Phi(_) => false,
+                            Op::Bin(Bin::UDiv | Bin::SDiv | Bin::URem, ..) => false,
+                            _ => {
+                                self.class(&effects, i) == Effect::Pure
+                                    || every_fixed.is_some_and(|every| self.fixed_read(i, every))
+                            }
+                        };
+                        let invariant = movable && {
+                            let mut ok = true;
+                            for_each_operand(&self.insts[i as usize].op, |v| {
+                                if let V::Inst(op) = v {
+                                    let def_blk = block_of[op as usize];
+                                    if def_blk == usize::MAX || lp.in_loop[def_blk] {
+                                        ok = false;
+                                    }
+                                }
+                            });
+                            ok
+                        };
+                        if invariant {
+                            self.blocks[lp.preheader].body.push(i);
+                            block_of[i as usize] = lp.preheader;
+                            round_moved = true;
+                            any_moved = true;
+                        } else {
+                            kept.push(i);
+                        }
+                    }
+                    self.blocks[b].body = kept;
+                }
+            }
+        }
+        any_moved
+    }
+
     /// [`FOLD`]: a branch on a constant goes one way. The side not taken
     /// loses the branching block's values at its joins, and so do the joins
     /// of blocks that nothing reaches any more. Returns whether a branch
@@ -1467,5 +1692,126 @@ impl Module {
                 *f = new[*f as usize];
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::Block;
+    use super::*;
+
+    fn add_block(m: &mut Module) -> usize {
+        let id = m.blocks.len();
+        m.blocks.push(Block::default());
+        id
+    }
+
+    fn add_phi(m: &mut Module, b: usize, ty: Ty, incoming: Vec<(V, usize)>) -> V {
+        let id = m.insts.len() as u32;
+        m.insts.push(Inst {
+            ty,
+            op: Op::Phi(incoming),
+        });
+        m.blocks[b].phis.push(id);
+        V::Inst(id)
+    }
+
+    #[test]
+    fn licm_hoists_invariant_chain_and_keeps_div_and_variant() {
+        let mut m = Module::default();
+        let i32_ty = m.int(32);
+        let i1_ty = m.int(1);
+        let void_ty = m.void();
+        let sink_ty = m.func_ty(void_ty, vec![i32_ty]);
+        let src_ty = m.func_ty(i32_ty, vec![]);
+        let V::Func(sink) = m.function("dx.op.sink", sink_ty, None, false) else {
+            unreachable!()
+        };
+        let V::Func(src) = m.function("dx.op.src", src_ty, Some(Attr::ReadNone), false) else {
+            unreachable!()
+        };
+
+        let pre = add_block(&mut m);
+        let hdr = add_block(&mut m);
+        let exit = add_block(&mut m);
+
+        let base = m.push(pre, i32_ty, Op::Call(src, vec![]));
+        let c1 = m.i32(1);
+        let c4 = m.i32(4);
+        let c8 = m.i32(8);
+        let limit = m.i32(10);
+        m.blocks[pre].term = Some(Term::Br(hdr));
+
+        let iv = add_phi(&mut m, hdr, i32_ty, vec![(c1, pre)]);
+        let inv1 = m.push(hdr, i32_ty, Op::Bin(Bin::Add, base, c4));
+        let inv2 = m.push(hdr, i32_ty, Op::Bin(Bin::Shl, inv1, c1));
+        let div = m.push(hdr, i32_ty, Op::Bin(Bin::UDiv, base, c8));
+        let sum1 = m.push(hdr, i32_ty, Op::Bin(Bin::Add, iv, inv2));
+        let sum2 = m.push(hdr, i32_ty, Op::Bin(Bin::Add, sum1, div));
+        let _ = m.push(hdr, void_ty, Op::Call(sink, vec![sum2]));
+        let next = m.push(hdr, i32_ty, Op::Bin(Bin::Add, iv, c1));
+        if let V::Inst(p) = iv
+            && let Op::Phi(inc) = &mut m.insts[p as usize].op
+        {
+            inc.push((next, hdr));
+        }
+        let cond = m.push(hdr, i1_ty, Op::Cmp(pred::IULT, next, limit));
+        m.blocks[hdr].term = Some(Term::CondBr(cond, hdr, exit));
+        m.blocks[exit].term = Some(Term::Ret);
+
+        m.optimise(ALL);
+
+        let V::Inst(inv1_id) = inv1 else { unreachable!() };
+        let V::Inst(inv2_id) = inv2 else { unreachable!() };
+        let V::Inst(div_id) = div else { unreachable!() };
+        assert!(m.blocks[pre].body.contains(&inv1_id), "inv1 should hoist to preheader");
+        assert!(m.blocks[pre].body.contains(&inv2_id), "inv2 should hoist to preheader");
+        assert!(!m.blocks[hdr].body.contains(&inv1_id));
+        assert!(!m.blocks[hdr].body.contains(&inv2_id));
+        assert!(m.blocks[hdr].body.contains(&div_id), "division must stay inside loop");
+    }
+
+    #[test]
+    fn fold_reassociates_constants_and_cndmask_cmp() {
+        let mut m = Module::default();
+        let i32_ty = m.int(32);
+        let i1_ty = m.int(1);
+        let void_ty = m.void();
+        let sink_ty = m.func_ty(void_ty, vec![i32_ty]);
+        let src_ty = m.func_ty(i32_ty, vec![]);
+        let V::Func(sink) = m.function("dx.op.sink", sink_ty, None, false) else {
+            unreachable!()
+        };
+        let V::Func(src) = m.function("dx.op.src", src_ty, Some(Attr::ReadNone), false) else {
+            unreachable!()
+        };
+
+        let b = add_block(&mut m);
+        let x = m.push(b, i32_ty, Op::Call(src, vec![]));
+        let c0 = m.i32(0);
+        let c1 = m.i32(1);
+        let c4 = m.i32(4);
+        let c8 = m.i32(8);
+
+        let a1 = m.push(b, i32_ty, Op::Bin(Bin::Add, x, c4));
+        let a2 = m.push(b, i32_ty, Op::Bin(Bin::Add, a1, c8));
+        let xz = m.push(b, i32_ty, Op::Bin(Bin::Xor, x, x));
+        let cmp0 = m.push(b, i1_ty, Op::Cmp(pred::NE, x, c0));
+        let sel = m.push(b, i32_ty, Op::Select(cmp0, c1, c0));
+        let cmp1 = m.push(b, i1_ty, Op::Cmp(pred::NE, sel, c0));
+        let out = m.push(b, i32_ty, Op::Select(cmp1, a2, xz));
+        let _ = m.push(b, void_ty, Op::Call(sink, vec![out]));
+        m.blocks[b].term = Some(Term::Ret);
+
+        m.optimise(ALL);
+
+        let V::Inst(a1_id) = a1 else { unreachable!() };
+        let V::Inst(xz_id) = xz else { unreachable!() };
+        let V::Inst(sel_id) = sel else { unreachable!() };
+        let V::Inst(cmp1_id) = cmp1 else { unreachable!() };
+        assert!(!m.blocks[b].body.contains(&a1_id), "inner add should be folded away");
+        assert!(!m.blocks[b].body.contains(&xz_id), "x ^ x should fold to 0");
+        assert!(!m.blocks[b].body.contains(&sel_id), "cndmask select should be folded away");
+        assert!(!m.blocks[b].body.contains(&cmp1_id), "cmp_ne(select(c,1,0),0) should fold to c");
     }
 }

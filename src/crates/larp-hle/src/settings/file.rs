@@ -141,6 +141,27 @@ pub(super) fn when(when: When) -> String {
     }
 }
 
+/// `text`, a file an earlier version may have written, as this version's
+/// ([`default_text`]) with the values `text` sets: every option with its
+/// comment and its values as this version knows them, and every value the
+/// file set kept, at its option's place (one this version does not list at
+/// the end of its section, as before; later lines win over earlier ones,
+/// as in [`File::entries`]). Lines that are no entry nor comment are left
+/// out: they were ignored. The file is written once, when there is none,
+/// and later only changed line by line ([`File::set`]): a file of an
+/// earlier version kept its comments, so the values of the options added
+/// since were in no comment, and the launcher, which lists the values off
+/// the comments, did not offer them.
+pub(super) fn refreshed(text: &str) -> String {
+    let old = File::parse(text);
+    let mut new = File::parse(&default_text());
+    for e in old.entries() {
+        let page = SETTINGS.iter().find(|s| s.key == e.key).map_or(Page::Picture, |s| s.page);
+        new.set(e.key, e.value, page);
+    }
+    new.text()
+}
+
 /// The file as it is written when there is none: every option at its
 /// default, which leaves the title's own values.
 pub(super) fn default_text() -> String {
@@ -177,4 +198,36 @@ pub(super) fn default_text() -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An earlier version's file: its own comments, a value set, a key this
+    /// version does not list, a key set twice and a stray line.
+    const OLD: &str = "; old header\n\n[picture]\n\n; Frame generator. Old.\n; Values: default, dlss, fsr.\nframe_generator = fsr\n\n; Upscaler. Old.\n; Values: default, off, dlss.\nupscaler = dlss\nupscaler = off\ngone_key = 7\nnot an entry\n";
+
+    #[test]
+    fn refreshed_keeps_values_and_takes_this_versions_comments() {
+        let fresh = refreshed(OLD);
+        let file = File::parse(&fresh);
+        let value = |key: &str| file.entries().filter(|e| e.key == key).last().map(|e| e.value.to_owned());
+        assert_eq!(value("frame_generator").as_deref(), Some("fsr"));
+        // The later line won, as when it is read.
+        assert_eq!(value("upscaler").as_deref(), Some("off"));
+        assert_eq!(file.entries().filter(|e| e.key == "upscaler").count(), 1);
+        assert_eq!(value("gone_key").as_deref(), Some("7"));
+        // This version's comments, with the values added since.
+        assert!(fresh.contains("skodar"), "{fresh}");
+        assert!(fresh.contains("dlss-rr"), "{fresh}");
+        assert!(!fresh.contains("old header"));
+        assert_eq!(file.strays().count(), 0);
+        // Every option this version lists has its line.
+        for s in SETTINGS.iter().filter(|s| !s.at_launch()) {
+            assert!(value(s.key).is_some(), "{} has no line", s.key);
+        }
+        // Brought up once: a second pass changes nothing.
+        assert_eq!(refreshed(&fresh), fresh);
+    }
 }

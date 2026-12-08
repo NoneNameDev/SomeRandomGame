@@ -46,7 +46,7 @@ In accordance with **Section 5 of the GNU General Public License v3.0**:
 - **Smoother Frame Generation Pacing (`dlssfg.rs`, `frame.rs`):**
   - EWMA frame interval smoothing (75% history / 25% latest, clamped `8..67 ms`) and clamped `frame_ms` for stable FSR 3.1 optical flow pacing.
   - Sub-millisecond hybrid sleep + lock-free spin finish in `frame::wait()` and `dlssfg::pacer()` to reduce Windows timer judder on 30 → 60 FPS pacing.
-- **Audio Reverb Workaround (`dsp_convolution = off`):** Exposes `LARP_DSP_CONVOLUTION=0` to prevent reverb NaN propagation muting the audio mix.
+- **Audio DSP (`dsp_convolution = on`):** Phone calls and reverb go through the audio DSP's convolution. `off` (`LARP_DSP_CONVOLUTION=0`) silences it, and the other side of a phone call is not heard; a sample that is not finite is already replaced by silence in the program.
 - **Release Build Config (`.cargo/config.toml`):** Compiled with `-C target-cpu=native` + Thin LTO.
 
 ---
@@ -85,7 +85,7 @@ In accordance with **Section 5 of the GNU General Public License v3.0**:
 | `shadow_soft_shadows` / `shadow_grass` / `ssro` | `low` / `low` / `1` | Cuts heavy screen-space & shadow GPU overhead |
 | `lod_scale` / `small_cull_threshold` | `default` / `default` | Prevents shadow-caster LOD popping |
 | `stream_budget` / `card_budget` / `kept_max_mb` | `6000` / `10200` / `2560` | Keeps VRAM within 12 GB without missing textures |
-| `dsp_convolution` | `off` | Prevents reverb NaN audio silence |
+| `dsp_convolution` | `on` | Phone calls and reverb (off mutes the other side of a call) |
 
 > **Tip:** If subtle contact shadows still shimmer on your GPU, set `directional_screen_space_shadow_quality = 0` in the **RT & Shadows** tab or switch `upscaler_mode = quality`.
 

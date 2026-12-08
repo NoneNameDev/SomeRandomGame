@@ -256,7 +256,28 @@ fn save(path: &Path, text: &str) -> std::io::Result<()> {
 /// title runs.
 pub fn load(path: PathBuf) {
     let text = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
+        // An earlier version's file is brought up to this version's options
+        // and comments, its values kept (`file::refreshed`). A byte order
+        // mark (a launcher's write) made the first line no comment.
+        Ok(text) => {
+            let text = text.trim_start_matches('\u{feff}');
+            let fresh = file::refreshed(text);
+            if fresh == text.replace("\r\n", "\n") {
+                fresh
+            } else {
+                match save(&path, &fresh) {
+                    Ok(()) => println!(
+                        "settings       {} brought up to this version's options and comments, its values kept",
+                        path.display()
+                    ),
+                    Err(e) => tracing::warn!(
+                        "settings: {} not brought up to this version's options ({e}); read as it is",
+                        path.display()
+                    ),
+                }
+                fresh
+            }
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let text = file::default_text();
             match save(&path, &text) {

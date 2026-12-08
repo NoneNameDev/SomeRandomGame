@@ -112,8 +112,10 @@ mod own_bits;
 mod rect;
 mod sampler;
 mod shader;
+pub mod spirv;
 mod threading;
 pub mod validator;
+pub mod vk_probe;
 mod wave;
 
 use crate::dxbc::{Container, FourCC};

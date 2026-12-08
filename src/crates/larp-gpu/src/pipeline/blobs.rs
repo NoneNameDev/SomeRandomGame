@@ -325,11 +325,45 @@ pub(crate) fn passed_over() -> bool {
     WARMING.get().1
 }
 
-/// Whether the entry named `name` is queued for the writer or on disk at
-/// its full header's length (a damaged one is found when it is read).
+/// Lazily opened packed blob store (`<entries>/blobs.lpc`), enabled unless
+/// `LARP_PACK_CACHE=0`. Replaces up to 100k loose NTFS files with a single
+/// append-only file + in-memory O(1) index.
+fn pack_store() -> Option<&'static larp_pipeline::PackStore> {
+    static PACK: OnceLock<Option<larp_pipeline::PackStore>> = OnceLock::new();
+    PACK.get_or_init(|| {
+        if !larp_pipeline::pack_cache_enabled() {
+            return None;
+        }
+        let dir = entries()?;
+        match larp_pipeline::PackStore::open(dir.join("blobs.lpc")) {
+            Ok(store) => {
+                tracing::info!(
+                    path = %store.path().display(),
+                    entries = store.len(),
+                    "pipeline blobs: using packed .lpc store"
+                );
+                Some(store)
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "pipeline blobs: cannot open .lpc store, falling back to loose files");
+                None
+            }
+        }
+    })
+    .as_ref()
+}
+
+/// Whether the entry named `name` is queued for the writer, in the packed
+/// `.lpc` index (O(1) RAM lookup), or on disk as a legacy loose file.
 fn on_disk(name: &str) -> bool {
     if QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|q| q.contains_key(name)) {
         return true;
+    }
+    if let Some(pack) = pack_store() {
+        let key = larp_pipeline::PackStore::key_from_str(name);
+        if pack.contains(&key) {
+            return true;
+        }
     }
     entries().is_some_and(|dir| std::fs::metadata(path_of(&dir, name)).is_ok_and(|m| m.len() > HEADER as u64))
 }
@@ -344,14 +378,29 @@ enum Found {
     Damaged,
 }
 
-/// The entry named `name`: still in the writer's queue, or on disk.
+/// The entry named `name`: still in the writer's queue, in the `.lpc` pack
+/// store, or in a legacy loose file on disk.
 fn read(name: &str) -> Found {
     if let Some(blob) = QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|q| q.get(name)) {
         return Found::Blob(blob.clone());
     }
-    let Some(dir) = entries() else { return Found::Absent };
     let _zone = larp_tracy::zone!("pipeline blob: read");
     let began = Instant::now();
+    if let Some(pack) = pack_store() {
+        let key = larp_pipeline::PackStore::key_from_str(name);
+        match pack.get(&key) {
+            larp_pipeline::pack::ReadResult::Found(bytes) => {
+                COUNTS.read.add(began.elapsed());
+                return Found::Blob(Arc::from(bytes));
+            }
+            larp_pipeline::pack::ReadResult::Damaged => {
+                COUNTS.read.add(began.elapsed());
+                return Found::Damaged;
+            }
+            larp_pipeline::pack::ReadResult::Absent => {}
+        }
+    }
+    let Some(dir) = entries() else { return Found::Absent };
     let bytes = std::fs::read(path_of(&dir, name));
     let found = match bytes {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Found::Absent,
@@ -623,11 +672,30 @@ fn send(job: Job) -> bool {
         .is_some_and(|sender| sender.lock().unwrap_or_else(|e| e.into_inner()).send(job).is_ok())
 }
 
-/// Writes the entry named `name` (the writer's thread): to a temporary
-/// name beside it, renamed over it when whole.
+/// Writes the entry named `name` (the writer's thread): into the packed `.lpc`
+/// store when enabled, else to a temporary loose file renamed over it when whole.
 fn write(name: &str, blob: &[u8], replace: bool) {
-    let Some(dir) = entries() else { return };
     let _zone = larp_tracy::zone!("pipeline blob: write");
+    if let Some(pack) = pack_store() {
+        let key = larp_pipeline::PackStore::key_from_str(name);
+        let began = Instant::now();
+        match pack.put(key, blob, replace) {
+            Ok(true) => {
+                COUNTS.write.add(began.elapsed());
+                COUNTS.written.fetch_add(1, Relaxed);
+                COUNTS.written_bytes.fetch_add(blob.len() as u64, Relaxed);
+            }
+            Ok(false) => {}
+            Err(e) => {
+                COUNTS.write.add(began.elapsed());
+                if COUNTS.write_failed.fetch_add(1, Relaxed) == 0 {
+                    tracing::warn!(error = %e, path = %pack.path().display(), "pipeline blobs: pack write failed");
+                }
+            }
+        }
+        return;
+    }
+    let Some(dir) = entries() else { return };
     let path = path_of(&dir, name);
     if !replace && path.is_file() {
         return;

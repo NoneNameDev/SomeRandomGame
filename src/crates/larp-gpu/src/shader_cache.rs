@@ -179,13 +179,13 @@ fn cached(
         translate,
         ran: AtomicBool::new(false),
     };
-    for _ in 0..2 {
-        let path = cache
-            .get_or_convert(&converter, &input)
+    for attempt in 0..2 {
+        let bytes = cache
+            .get_or_convert_bytes(&converter, &input, attempt > 0)
             .map_err(|e| format!("{e:#}"))?;
         let read = {
-            let _zone = larp_tracy::zone!("shader cache: read");
-            std::fs::read(&path).ok().and_then(|b| decode(&b))
+            let _zone = larp_tracy::zone!("shader cache: decode");
+            decode(&bytes)
         };
         if let Some(shader) = read {
             let (counter, what) = if converter.ran.load(Ordering::Relaxed) {
@@ -194,11 +194,10 @@ fn cached(
                 (&HITS, "from the cache")
             };
             counter.fetch_add(1, Ordering::Relaxed);
-            tracing::trace!(path = %path.display(), "shader cache: {what}");
+            tracing::trace!("shader cache: {what}");
             return Ok(shader);
         }
-        tracing::debug!(path = %path.display(), "shader cache: entry unreadable, translated again");
-        let _ = std::fs::remove_file(&path);
+        tracing::debug!("shader cache: entry unreadable, translated again");
     }
     MISSES.fetch_add(1, Ordering::Relaxed);
     (converter.translate)(container)

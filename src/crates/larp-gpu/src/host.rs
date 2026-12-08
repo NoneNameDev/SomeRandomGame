@@ -1311,6 +1311,11 @@ pub(crate) static PREPARING: [std::sync::atomic::AtomicU64; 2] = [
     std::sync::atomic::AtomicU64::new(0),
     std::sync::atomic::AtomicU64::new(0),
 ];
+/// Breakdown of `preparing` microseconds across `Host::submit`:
+/// [0] ask, [1] steps, [2] prel, [3] flush, [4] snap,
+/// [5] pieces_send, [6] texture_send, [7] open_uses, [8] small_send,
+/// [9] heapfeed_send, [10] sparse_send, [11] card_before.
+static PREP_STAGES: [std::sync::atomic::AtomicU64; 12] = [const { std::sync::atomic::AtomicU64::new(0) }; 12];
 
 /// Host buffers made since the start, as (count, bytes): in the upload heap
 /// (staging, list scratch), shared with the processor (host copies of title
@@ -8823,6 +8828,8 @@ impl Host {
         let mut settled = std::time::Duration::ZERO;
         crate::submitzones::to(crate::submitzones::Place::AskOnce);
         crate::vmcalls::set(crate::vmcalls::Phase::AskOnce);
+        let t_ask = std::time::Instant::now();
+        let settled_before_ask = settled;
         // One write-watch asking for everything the submission refreshes
         // (`crate::watch::ask_once`): per copy, the span of its refreshed
         // ranges.
@@ -8896,6 +8903,10 @@ impl Host {
                 crate::watch::ask_once(&ranges);
             }
         }
+        PREP_STAGES[0].fetch_add(
+            t_ask.elapsed().saturating_sub(settled.saturating_sub(settled_before_ask)).as_micros() as u64,
+            Ordering::Relaxed,
+        );
         crate::vmcalls::set(crate::vmcalls::Phase::Refresh);
         let mut noted = PreludeNotes::default();
         // Where groups of `lists` end ([`Host::send_groups`]), and per run
@@ -8903,8 +8914,12 @@ impl Host {
         let mut ends: Vec<usize> = Vec::new();
         let mut groups_of: Vec<usize> = Vec::with_capacity(runs.len());
         let mut waits: Vec<(usize, usize)> = Vec::new();
+        let mut steps_us = 0u64;
+        let mut prel_us = 0u64;
         for (i, list) in runs.iter().enumerate() {
             crate::submitzones::to(crate::submitzones::Place::Steps);
+            let t_step = std::time::Instant::now();
+            let settled_before_step = settled;
             // Fills of this list to be done on the CPU once the flights
             // that write their bytes have landed ([`fill_late`]): waited
             // for here, with no list's steps under way.
@@ -8936,7 +8951,9 @@ impl Host {
                 }
             }
             list.run_deferred(&mut batch);
+            steps_us += t_step.elapsed().saturating_sub(settled.saturating_sub(settled_before_step)).as_micros() as u64;
             crate::submitzones::to(crate::submitzones::Place::Preludes);
+            let t_prel = std::time::Instant::now();
             firsts.push(lists.len());
             let repeat = list.repeat();
             if repeat.again
@@ -8971,18 +8988,25 @@ impl Host {
             if late && list.ends_at_write() {
                 ends.push(lists.len());
             }
+            prel_us += t_prel.elapsed().as_micros() as u64;
         }
+        PREP_STAGES[1].fetch_add(steps_us, Ordering::Relaxed);
         // Copies of the textures the title reads by raw address
         // (`crate::copyback`), behind the lists that wrote them; every
         // host texture's layouts are as the lists leave them.
+        let t_behind = std::time::Instant::now();
         if !own {
             if let Some(behind) = crate::copyback::behind(self, runs, this_submission, &mut noted.moves) {
                 lists.push(Some(behind));
             }
         }
+        PREP_STAGES[2].fetch_add(prel_us + t_behind.elapsed().as_micros() as u64, Ordering::Relaxed);
         crate::submitzones::to(crate::submitzones::Place::Flush);
+        let t_flush = std::time::Instant::now();
         batch.flush();
+        PREP_STAGES[3].fetch_add(t_flush.elapsed().as_micros() as u64, Ordering::Relaxed);
         crate::submitzones::to(crate::submitzones::Place::Snapshots);
+        let t_snap = std::time::Instant::now();
         crate::watch::ask_once_end();
         crate::vmcalls::set(crate::vmcalls::Phase::Snapshot);
         // The snapshots of the ranges shaders may write, left for now
@@ -8995,6 +9019,7 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::SnapshotUs, snapshots.elapsed().as_micros() as u64);
         }
+        PREP_STAGES[4].fetch_add(t_snap.elapsed().as_micros() as u64, Ordering::Relaxed);
         crate::vmcalls::set(crate::vmcalls::Phase::CardBefore);
         // Copies in the card's memory: what changed on their CPU side goes
         // up ahead of the lists, and a compare of what the shaders may
@@ -9007,12 +9032,16 @@ impl Host {
         }
         // The pieces' uploads (`crate::pieces`): ahead of everything of
         // this submission.
+        let t_p = std::time::Instant::now();
         crate::submitzones::to(crate::submitzones::Place::PiecesSend);
         self.pieces_send(this_submission);
+        PREP_STAGES[5].fetch_add(t_p.elapsed().as_micros() as u64, Ordering::Relaxed);
         // Textures of the title's events (`crate::texevents`): their copies
         // ahead of this submission's lists, then the slots the events wrote.
+        let t_tex = std::time::Instant::now();
         crate::submitzones::to(crate::submitzones::Place::TextureSend);
         self.texture_send(this_submission);
+        PREP_STAGES[6].fetch_add(t_tex.elapsed().as_micros() as u64, Ordering::Relaxed);
         // Buffer objects (`crate::bufobj`, diagnostics): the lists that used
         // one while a write lock on it was open, against the lock now; and
         // the check's sweep, once a frame.
@@ -9021,6 +9050,7 @@ impl Host {
         // close that would send them up has not come or comes later. Its
         // bytes as they are now go up ahead of this submission, as the
         // console's GPU reads them when the list runs.
+        let t_open = std::time::Instant::now();
         for l in runs.iter() {
             // Diagnostics: the list's uses of textures against the title's
             // barriers, in the order of submission.
@@ -9040,28 +9070,37 @@ impl Host {
         }
         #[cfg(feature = "diagnostics")]
         crate::bufobj::check::sweep();
+        PREP_STAGES[7].fetch_add(t_open.elapsed().as_micros() as u64, Ordering::Relaxed);
         // Taken buffers' and buffer objects' bytes
         // (`crate::shadow::owned_sends`): up ahead of everything.
+        let t_small = std::time::Instant::now();
         crate::submitzones::to(crate::submitzones::Place::SmallSend);
         if crate::shadow::owned_sends_waiting() {
             self.small_send(this_submission);
         }
+        PREP_STAGES[8].fetch_add(t_small.elapsed().as_micros() as u64, Ordering::Relaxed);
         // The fed heap's copies (`crate::heapfeed`), whichever threads
         // queued them: to the copy queue, and this submission's lists behind
         // them where they are sent ([`Host::behind_copies`]).
+        let t_heap = std::time::Instant::now();
         if crate::heapfeed::queued() {
             crate::heapfeed::send(self, this_submission);
         }
+        PREP_STAGES[9].fetch_add(t_heap.elapsed().as_micros() as u64, Ordering::Relaxed);
         // Tile mappings of reserved buffers (`crate::sparse`): the memory of
         // what the lists of this submission and later ones use, on the
         // graphics queue ahead of them.
+        let t_sparse = std::time::Instant::now();
         crate::sparse::send(self);
+        PREP_STAGES[10].fetch_add(t_sparse.elapsed().as_micros() as u64, Ordering::Relaxed);
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
+        let t_card = std::time::Instant::now();
         let card = self.card_before(runs, flown);
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
         }
         self.sends_signal(&mut submitted, late);
+        PREP_STAGES[11].fetch_add(t_card.elapsed().as_micros() as u64, Ordering::Relaxed);
         let prepared = std::time::Instant::now();
         // What the lists touch, kept with the flight for the other queue's
         // work while they may run; the lists behind the other queue's
@@ -10978,6 +11017,7 @@ impl HostList {
         crate::passrec::submitted(self);
         self.card_declared.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        let has_planned = PLANNED.with(|p| !p.borrow().is_empty());
         for step in &self.deferred().copies {
             // The profiler's zone of the step, by kind (fine zones).
             let _zone = if larp_tracy::fine() {
@@ -11084,38 +11124,40 @@ impl HostList {
                     // bytes closed to this copy's refreshes first (the
                     // refresh leaves them as they are), until this flight
                     // lands.
-                    PLANNED.with(|p| {
-                        if let Some(Planned::Refresh(pieces)) = p.borrow().get(&(step as *const Step as usize)) {
-                            for (source, a, b) in pieces {
-                                if let (Some(from), Some(to)) = (source.offset_in(*a as u64), shadow.offset_in(*a as u64)) {
-                                    {
-                                        let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Declare);
-                                        shadow.closing(*a, b - a);
+                    if has_planned {
+                        PLANNED.with(|p| {
+                            if let Some(Planned::Refresh(pieces)) = p.borrow().get(&(step as *const Step as usize)) {
+                                for (source, a, b) in pieces {
+                                    if let (Some(from), Some(to)) = (source.offset_in(*a as u64), shadow.offset_in(*a as u64)) {
+                                        {
+                                            let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Declare);
+                                            shadow.closing(*a, b - a);
+                                        }
+                                        self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).push((
+                                            shadow.clone(),
+                                            *a,
+                                            b - a,
+                                            source.clone(),
+                                        ));
+                                        CARD_COPIES.with(|c| {
+                                            c.borrow_mut().push(CardCopy {
+                                                src: source.clone(),
+                                                from,
+                                                dst: shadow.clone(),
+                                                to,
+                                                len: (b - a) as u64,
+                                            })
+                                        });
+                                        CARD_ORDER[4].fetch_add((b - a) as u64, Ordering::Relaxed);
                                     }
-                                    self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).push((
-                                        shadow.clone(),
-                                        *a,
-                                        b - a,
-                                        source.clone(),
-                                    ));
-                                    CARD_COPIES.with(|c| {
-                                        c.borrow_mut().push(CardCopy {
-                                            src: source.clone(),
-                                            from,
-                                            dst: shadow.clone(),
-                                            to,
-                                            len: (b - a) as u64,
-                                        })
-                                    });
-                                    CARD_ORDER[4].fetch_add((b - a) as u64, Ordering::Relaxed);
+                                }
+                                CARD_ORDER[3].fetch_add(1, Ordering::Relaxed);
+                                if !shadow.carded() {
+                                    CARD_ORDER[9].fetch_add(1, Ordering::Relaxed);
                                 }
                             }
-                            CARD_ORDER[3].fetch_add(1, Ordering::Relaxed);
-                            if !shadow.carded() {
-                                CARD_ORDER[9].fetch_add(1, Ordering::Relaxed);
-                            }
-                        }
-                    });
+                        });
+                    }
                     batch.add(shadow, *address, *len, *ask);
                     continue;
                 }
@@ -12216,6 +12258,9 @@ impl Meter {
         let [cpu, gpu] = [0, 1].map(|i| {
             SUBMISSION_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames
         });
+        let prep_s: [f64; 12] = std::array::from_fn(|i| {
+            PREP_STAGES[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames
+        });
         let [copy_ms, copy_mb] = [0, 1].map(|i| {
             let scale = if i % 2 == 0 { 1e3 } else { 1e6 };
             PREPARING[i].swap(0, Ordering::Relaxed) as f64 / scale / frames
@@ -12472,10 +12517,14 @@ impl Meter {
                 du2 = crate::resource::DEPTH_UNORDERED[2].load(Ordering::Relaxed),
                 du3 = crate::resource::DEPTH_UNORDERED[3].load(Ordering::Relaxed),
             );
+            let [p_ask, p_steps, p_prel, p_flush, p_snap, p_pieces, p_tex, p_open, p_small, p_heap, p_sparse, p_card] = prep_s;
             tracing::info!(
-                "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} ms preparing: copies {copy_ms:.1} ms {copy_mb:.1} MB; {gpu:.1} ms \
-                 on the GPU; {back_ms:.1} ms copying back {back_mb:.1} MB), {draws:.0} draws/frame; dropped per frame: \
-                 {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions",
+                "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} ms preparing [ask {p_ask:.1}, steps {p_steps:.1}, prel {p_prel:.1}, \
+                 flush {p_flush:.1}, snap {p_snap:.1}, pieces {p_pieces:.1}, tex {p_tex:.1}, open {p_open:.1}, small {p_small:.1}, \
+                 heap {p_heap:.1}, sparse {p_sparse:.1}, card {p_card:.1}]: copies {copy_ms:.1} ms \
+                 {copy_mb:.1} MB; {gpu:.1} ms on the GPU; {back_ms:.1} ms copying back {back_mb:.1} MB), {draws:.0} \
+                 draws/frame; dropped per frame: {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} \
+                 indirect executions",
                 making = crate::pipeline::making(),
             );
             crate::cardzones::report();

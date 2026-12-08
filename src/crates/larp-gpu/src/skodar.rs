@@ -349,6 +349,12 @@ unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
     }
 }
 
+/// Whether Streamline was loaded and initialised here ([`init`]) and has not
+/// failed since: `crate::streamline`'s own setup must then not run.
+pub(crate) fn loaded() -> bool {
+    SL.get().is_some() && MISSING.get().is_none()
+}
+
 /// The host device is made: Streamline is given it, its feature functions
 /// are fetched, and the graphics queue is made through its proxy of the
 /// device. The native queue behind that proxy, for all the host's graphics

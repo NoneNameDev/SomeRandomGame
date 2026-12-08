@@ -93,7 +93,7 @@ $I18N = @{
 
         card_flags_t     = 'Additional Launch Options'
         chk_mnk          = 'Mouse & Keyboard support (use bindings.ini)'
-        chk_dsp          = 'Disable DSP reverb convolution (LARP_DSP_CONVOLUTION=0 — fixes missing audio)'
+        chk_dsp          = 'Disable audio DSP convolution (LARP_DSP_CONVOLUTION=0) — mutes reverb and the other side of phone calls'
         chk_vec_loads    = 'Vectorized shader buffer loads (LARP_VEC_LOADS=all — cuts GPU texture-pipe & I-cache stalls)'
         chk_perf         = 'Show F9 performance overlay on startup'
         chk_intro        = 'Play intro video (-Intro)'
@@ -258,7 +258,7 @@ $I18N = @{
 
         card_flags_t     = 'Дополнительные опции запуска'
         chk_mnk          = 'Клавиатура и мышь (использовать bindings.ini)'
-        chk_dsp          = 'Отключить DSP-реверберацию (LARP_DSP_CONVOLUTION=0 — фикс пропадания звука)'
+        chk_dsp          = 'Отключить DSP-свёртку звука (LARP_DSP_CONVOLUTION=0) — пропадут реверберация и голос собеседника в звонках'
         chk_vec_loads    = 'Векторные чтения буферов в шейдерах (LARP_VEC_LOADS=all — меньше простоев GPU и I-cache)'
         chk_perf         = 'Показывать панель производительности (F9) сразу при запуске'
         chk_intro        = 'Показывать вступительный ролик (-Intro)'

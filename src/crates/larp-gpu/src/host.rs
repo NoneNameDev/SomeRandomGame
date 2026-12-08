@@ -1593,8 +1593,17 @@ fn create() -> windows::core::Result<Host> {
         crate::pipeline::samplers::prime(&device);
         // Trim NVIDIA's memory-mapped DXCache views from working set so Windows does not page out game memory.
         crate::drivercache::second();
-        // Before any swap chain is made.
-        crate::streamline::init(&device);
+        // Before any swap chain is made. Not where Skodar or slfg loaded
+        // Streamline already: a second slInit and slSetD3DDevice of the same
+        // library made Skodar's own slSetD3DDevice fail with "invalid
+        // integration", and frame generation stayed off.
+        if crate::skodar::loaded() || crate::slfg::backend_streamline() {
+            tracing::info!(
+                "Streamline: the layer's own setup is skipped; the frame generator that loaded it sets it up"
+            );
+        } else {
+            crate::streamline::init(&device);
+        }
         #[cfg(feature = "aftermath")]
         crate::aftermath::initialize(&device);
         enhanced_barriers(&device)?;

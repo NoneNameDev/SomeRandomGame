@@ -38,6 +38,8 @@ mod tls;
 #[cfg(feature = "diagnostics")]
 mod tls_watch;
 mod windows;
+mod write_watch;
+pub use write_watch::{WriteWatch, start_write_watch, stop_write_watch, write_watch_running};
 
 pub use crash::{
     locate, log_crash, log_crashes_to, note_title_output, report_crashes, report_unhandled,

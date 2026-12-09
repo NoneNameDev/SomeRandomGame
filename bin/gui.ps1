@@ -495,13 +495,15 @@ $ruLabels = @{
 $valLabels = @{
     en = @{
         'default' = 'Default (Game)'; 'off' = 'Off'; 'on' = 'On'; 'low' = 'Low'; 'medium' = 'Medium'; 'high' = 'High'; 'ultra' = 'Ultra'
-        'dlss' = 'NVIDIA DLSS'; 'fsr' = 'AMD FSR'; 'quality' = 'Quality (67%)'; 'balanced' = 'Balanced (58%)'
+        'dlss' = 'NVIDIA DLSS'; 'fsr' = 'AMD FSR'; 'dlaa' = 'DLAA / Native AA (100%)'; 'ultra quality' = 'Ultra Quality (77%)'
+        'quality' = 'Quality (67%)'; 'balanced' = 'Balanced (58%)'
         'performance' = 'Performance (50%)'; 'ultra performance' = 'Ultra Performance (33%)'; 'boost' = 'On + Boost'
         'full' = 'Full'; '1 level down' = '-1 Level (saves VRAM)'; '2 levels down' = '-2 Levels (min VRAM)'
     }
     ru = @{
         'default' = 'По умолчанию (из игры)'; 'off' = 'Выкл (off)'; 'on' = 'Вкл (on)'; 'low' = 'Низкое (low)'; 'medium' = 'Среднее (medium)'
         'high' = 'Высокое (high)'; 'ultra' = 'Ультра (ultra)'; 'dlss' = 'NVIDIA DLSS'; 'fsr' = 'AMD FSR'
+        'dlaa' = 'DLAA / нативное сглаживание (100%)'; 'ultra quality' = 'Ультра-качество (77%)'
         'quality' = 'Качество (67%)'; 'balanced' = 'Баланс (58%)'; 'performance' = 'Производительность (50%)'
         'ultra performance' = 'Ультра-произв. (33%)'; 'boost' = 'Вкл + Boost'; 'full' = 'Полная (full)'
         '1 level down' = '-1 уровень (меньше VRAM)'; '2 levels down' = '-2 уровня (минимум VRAM)'

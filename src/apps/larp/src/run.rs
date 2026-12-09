@@ -155,6 +155,9 @@ pub fn run(
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
     larp_hle::debug::init(image.base(), image.info().size_of_image as usize);
+    // The F10 Debug tab's weapon and vehicle tools: the title's natives bound and PLAYER_PED_ID detoured,
+    // before the title runs (build 1.0.2.1 only; LARP_TEST_TOOLS=0 for none).
+    larp_hle::trainer::install(image.base(), image.info().size_of_image as usize);
     crate::hooks::rain_height_range(&hash, image.base());
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     #[cfg(feature = "diagnostics")]

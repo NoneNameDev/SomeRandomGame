@@ -5,6 +5,11 @@
 TRACY_CLIENT_SYS_CXXFLAGS = "-DTRACY_NO_CALLSTACK"
 
 [target.x86_64-pc-windows-msvc]
-# Enable native CPU instructions (AVX2/FMA/BMI2) for local builds (detiling,
-# BCpack decoding, hashing, command recording).
-rustflags = ["-C", "target-cpu=native"]
+# AVX2/FMA/BMI2 for the hot paths (detiling, BCpack decoding, hashing, command
+# recording): x86-64-v3, a fixed instruction set, not the build machine's own.
+# `target-cpu=native` built the published binary with whatever the build PC had
+# (AVX-512 on a Ryzen 7000), and it faulted at once with 0xC000001D on a CPU
+# without it (an i5-10400F, issue report on 0.0.4). x86-64-v3 runs on Intel
+# Haswell (2013) and later and AMD Zen and later; a local build for one's own PC
+# can still ask for more: `set RUSTFLAGS=-C target-cpu=native`.
+rustflags = ["-C", "target-cpu=x86-64-v3"]

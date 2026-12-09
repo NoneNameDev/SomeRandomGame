@@ -1303,6 +1303,8 @@ fn once_failed(what: &str, result: u32) {
 fn perf_quality(ratio: f32) -> i32 {
     match ratio {
         r if r >= 0.98 => 5,  // DLAA
+        // Ultra Quality (0.77) under MaxQuality's preset: NVIDIA's own UltraQuality value (4) is not
+        // offered by every DLSS version, and the render size is the asked one either way.
         r if r >= 0.65 => 2,  // MaxQuality (0.667)
         r if r >= 0.57 => 1,  // Balanced (0.58)
         r if r >= 0.49 => 0,  // MaxPerf (0.5)

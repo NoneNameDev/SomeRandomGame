@@ -13,6 +13,9 @@
 
 mod host;
 pub mod debug;
+mod memtool;
+pub mod trainer;
+mod inventory;
 pub mod modules;
 pub mod mouselook;
 mod registry;

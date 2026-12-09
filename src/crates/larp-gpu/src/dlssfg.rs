@@ -261,9 +261,15 @@ pub fn ask(count: u32) -> u32 {
 pub fn ask_generator(which: Option<u32>) {
     let requested = which.filter(|n| (1..=5).contains(n)).unwrap_or(0);
     let wants_skodar = matches!(requested, 4 | 5);
-    if SKODAR_AT_START.get().is_some_and(|&active| active != wants_skodar) {
-        tracing::info!("frame generation: switching to or from Skodar takes effect at the next start");
-        return;
+    if let Some(&at_start) = SKODAR_AT_START.get() {
+        // Skodar holds the swap chain only where Streamline loaded at the start. Asked for at the start
+        // but not there (no sl.interposer.dll), it holds nothing: the other generators are taken at once,
+        // not frozen off for the run.
+        let holds = at_start && crate::skodar::loaded();
+        if wants_skodar != holds {
+            tracing::info!("frame generation: switching to or from Skodar takes effect at the next start");
+            return;
+        }
     }
     ASKED_GENERATOR.store(requested, Relaxed);
 }

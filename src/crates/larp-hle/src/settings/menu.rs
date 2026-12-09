@@ -61,8 +61,86 @@ pub(super) struct Menu {
 
 const PAGES: [Page; 2] = [Page::Picture, Page::Untested];
 const DEBUG_PAGE: usize = 2;
-const TAB_COUNT: usize = 3;
-const TAB_NAMES: [&str; TAB_COUNT] = ["Picture", "Untested", "Debug"];
+/// The test tools (cash, weapons, vehicles, the value search): the items of [`DEBUG_ITEMS`] from
+/// [`CASH_ITEM`] on, on a page of their own.
+const CHEAT_PAGE: usize = 3;
+const TAB_COUNT: usize = 4;
+const TAB_NAMES: [&str; TAB_COUNT] = ["Picture", "Untested", "Debug", "Cheat Menu"];
+
+/// Item ids past [`DEBUG_ITEMS`]: the Cheat Menu's toggles (`crate::trainer::TOGGLES`, from
+/// [`TOGGLE_BASE`]) and one-off tools (`crate::trainer::TOOLS`, from [`TOOL_BASE`]).
+const TOGGLE_BASE: usize = 100;
+const TOOL_BASE: usize = 200;
+
+/// The Cheat Menu's items in the order shown: the player, weapons, vehicles, the world, then cash and
+/// the value search.
+const CHEAT_ORDER: [usize; 36] = [
+    // The player.
+    TOGGLE_BASE, // God Mode
+    TOGGLE_BASE + 1, // Invisible
+    TOGGLE_BASE + 2, // Never Wanted
+    TOGGLE_BASE + 3, // Police Ignore You
+    TOGGLE_BASE + 4, // Infinite Stamina
+    TOOL_BASE,       // Heal
+    TOOL_BASE + 1,   // Clear Wanted Level
+    TOOL_BASE + 2,   // Teleport To Waypoint
+    // Weapons.
+    WEAPON_ITEM,
+    TOGGLE_BASE + 5, // Infinite Ammo, No Reload
+    // Vehicles.
+    VEHICLE_ITEM,
+    TOOL_BASE + 3,   // Repair Vehicle
+    TOOL_BASE + 4,   // Flip Vehicle
+    TOGGLE_BASE + 6, // Vehicle God Mode
+    TOOL_BASE + 14,  // Make This Vehicle Yours
+    // The world.
+    TOGGLE_BASE + 7,  // No Traffic
+    TOGGLE_BASE + 8,  // No Pedestrians
+    TOGGLE_BASE + 9,  // Slow Motion
+    TOGGLE_BASE + 10, // Freeze Clock
+    TOOL_BASE + 5,    // Time 07:00
+    TOOL_BASE + 6,    // Time 12:00
+    TOOL_BASE + 7,    // Time 19:00
+    TOOL_BASE + 8,    // Time 00:00
+    TOOL_BASE + 9,    // Clear Area
+    // Money.
+    CASH_ITEM,
+    TOOL_BASE + 10, // Fill Wallet ($20,000)
+    TOOL_BASE + 11, // BuckMe +$100,000
+    TOOL_BASE + 12, // BuckMe +$1,000,000
+    TOOL_BASE + 13, // BuckMe = $999,999,999
+    // The value search.
+    VALUE_ITEM,
+    NEW_SEARCH_ITEM,
+    NEXT_SEARCH_ITEM,
+    RESULTS_ITEM,
+    SET_RESULTS_ITEM,
+    WATCH_ITEM,
+    SCAN_ITEM,
+];
+
+/// The items page `page` shows, by id (the Debug page: [`DEBUG_ITEMS`] up to the test tools).
+fn page_items(page: usize) -> Vec<usize> {
+    if page == CHEAT_PAGE {
+        CHEAT_ORDER.to_vec()
+    } else {
+        (0..CASH_ITEM).collect()
+    }
+}
+
+/// An item's label, description and badge, by id.
+fn item_text(id: usize) -> (&'static str, &'static str, &'static str) {
+    if id >= TOOL_BASE {
+        let t = &crate::trainer::TOOLS[id - TOOL_BASE];
+        (t.label, t.about, "run")
+    } else if id >= TOGGLE_BASE {
+        let t = &crate::trainer::TOGGLES[id - TOGGLE_BASE];
+        (t.label, t.about, "toggle")
+    } else {
+        let d = &DEBUG_ITEMS[id];
+        (d.label, d.about, d.badge)
+    }
+}
 
 struct DebugItem {
     label: &'static str,
@@ -70,7 +148,25 @@ struct DebugItem {
     badge: &'static str,
 }
 
-const DEBUG_ITEMS: [DebugItem; 18] = [
+/// The Debug page's test controls, after the others: player cash, the script table scan, and the
+/// value search (`crate::memtool`): the value, a new and a next search, the places found, writing
+/// the value to them, a write watch on the first.
+const CASH_ITEM: usize = 18;
+const SCAN_ITEM: usize = 19;
+const VALUE_ITEM: usize = 20;
+const NEW_SEARCH_ITEM: usize = 21;
+const NEXT_SEARCH_ITEM: usize = 22;
+const RESULTS_ITEM: usize = 23;
+const SET_RESULTS_ITEM: usize = 24;
+const WATCH_ITEM: usize = 25;
+/// The weapon and vehicle tools (`crate::trainer`): a list to pick from, Enter gives or spawns.
+const WEAPON_ITEM: usize = 26;
+const VEHICLE_ITEM: usize = 27;
+/// What each list shows while it is not being browsed: the last one picked.
+static WEAPON_AT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static VEHICLE_AT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+const DEBUG_ITEMS: [DebugItem; 28] = [
     DebugItem {
         label: "Time of Day (HH:MM:SS)",
         about: "Live in-game clock (build 1.0.2.1). Press Enter to adjust live: Left/Right +/-1 hour, Up/Down +/-15 min.",
@@ -161,6 +257,63 @@ const DEBUG_ITEMS: [DebugItem; 18] = [
         about: "Writes stack traces of all threads to the log for diagnosing hangs or frametime spikes.",
         badge: "action",
     },
+    DebugItem {
+        label: "Cash / BuckMe",
+        about: "Your pocket cash and BuckMe (bank) as the game counts them. Enter reads them again. The rows below change \
+                them (after Kerosene's wallet).",
+        badge: "test",
+    },
+    DebugItem {
+        label: "Scan Script Tables",
+        about: "For the coming weapon and vehicle tools: finds the game's tables of script functions in its memory and \
+                writes them to logs\\native-scan.txt. Run it in gameplay; read only.",
+        badge: "test",
+    },
+    DebugItem {
+        label: "Search Value",
+        about: "The number to search for (cash, ammo on screen). Enter: edit. Left/Right pick the digit, Up/Down change it; \
+                Enter or Esc ends.",
+        badge: "test",
+    },
+    DebugItem {
+        label: "New Search",
+        about: "Finds every place in the game's memory holding the value now. Reads all of its memory: about a minute.",
+        badge: "test",
+    },
+    DebugItem {
+        label: "Next Search",
+        about: "Change the number in the game (spend, shoot), set the new value above, then this keeps only the places \
+                holding it now.",
+        badge: "test",
+    },
+    DebugItem {
+        label: "Search Results",
+        about: "Places found. Enter writes the first 32 and the memory around the first to logs\\value-search.txt.",
+        badge: "test",
+    },
+    DebugItem {
+        label: "Write Value To Results",
+        about: "Writes the value above into every place found (32 at most): set cash or ammo once the search found it.",
+        badge: "test",
+    },
+    DebugItem {
+        label: "Watch Writes",
+        about: "Logs which game code writes the first place found (pick up or buy a weapon meanwhile). Enter starts, Enter \
+                again ends and writes logs\\write-watch.txt.",
+        badge: "test",
+    },
+    DebugItem {
+        label: "Give Weapon",
+        about: "Enter: pick a weapon (Left/Right one, Up/Down ten), Enter again gives it with full ammo, in hand. A full \
+                kind (2 long guns, 2 handguns, 1 melee) has one replaced. List: trainer\\weapons.txt.",
+        badge: "test",
+    },
+    DebugItem {
+        label: "Spawn Vehicle",
+        about: "Enter: pick a vehicle (Left/Right one, Up/Down ten), Enter again spawns it in front of you and seats you \
+                in it. List: trainer\\vehicles.txt.",
+        badge: "test",
+    },
 ];
 
 /// The options of page `page`, by index into the state's: not one given
@@ -241,8 +394,8 @@ fn close(s: &mut State) {
 
 fn act_on(s: &mut State, act: u32) {
     let page = s.menu.page;
-    if page == DEBUG_PAGE {
-        act_on_debug(s, act);
+    if page == DEBUG_PAGE || page == CHEAT_PAGE {
+        act_on_debug(s, act, page);
         return;
     }
     let list = on_page(s, page);
@@ -295,8 +448,63 @@ fn act_on(s: &mut State, act: u32) {
     }
 }
 
-fn act_on_debug(s: &mut State, act: u32) {
-    let at = s.menu.cursor[DEBUG_PAGE].min(DEBUG_ITEMS.len() - 1);
+fn act_on_debug(s: &mut State, act: u32, page: usize) {
+    let items = page_items(page);
+    let count = items.len();
+    let local = s.menu.cursor[page].min(count - 1);
+    let at = items[local];
+    if let Some(pick) = s.menu.edit
+        && (at == WEAPON_ITEM || at == VEHICLE_ITEM)
+    {
+        // Browsing a list: `edit` is the entry picked.
+        let lists = crate::trainer::lists();
+        let n = if at == WEAPON_ITEM { lists.weapons.len() } else { lists.vehicles.len() };
+        if act & BACK != 0 || n == 0 {
+            s.menu.edit = None;
+        } else if act & CONFIRM != 0 {
+            s.menu.edit = None;
+            let res = if at == WEAPON_ITEM {
+                WEAPON_AT.store(pick, std::sync::atomic::Ordering::Relaxed);
+                crate::trainer::give_weapon(lists.weapons[pick].0)
+            } else {
+                VEHICLE_AT.store(pick, std::sync::atomic::Ordering::Relaxed);
+                crate::trainer::spawn_vehicle(lists.vehicles[pick].0)
+            };
+            s.menu.note = Some(match res {
+                Ok(msg) | Err(msg) => msg,
+            });
+        } else {
+            let step: isize = if act & LEFT != 0 {
+                -1
+            } else if act & RIGHT != 0 {
+                1
+            } else if act & UP != 0 {
+                -10
+            } else if act & DOWN != 0 {
+                10
+            } else {
+                0
+            };
+            s.menu.edit = Some((pick as isize + step).rem_euclid(n as isize) as usize);
+        }
+        return;
+    }
+    if let Some(digit) = s.menu.edit
+        && at == VALUE_ITEM
+    {
+        // The value's editing: the digit picked is `edit` (0: ones).
+        if act & (CONFIRM | BACK) != 0 {
+            s.menu.edit = None;
+        } else if act & LEFT != 0 {
+            s.menu.edit = Some((digit + 1).min(9));
+        } else if act & RIGHT != 0 {
+            s.menu.edit = Some(digit.saturating_sub(1));
+        } else if act & (UP | DOWN) != 0 {
+            let unit = 10i64.pow(digit as u32);
+            crate::memtool::step_value(if act & UP != 0 { unit } else { -unit });
+        }
+        return;
+    }
     if s.menu.edit.is_some() {
         if act & (CONFIRM | BACK) != 0 {
             s.menu.edit = None;
@@ -331,6 +539,18 @@ fn act_on_debug(s: &mut State, act: u32) {
                 4 => crate::debug::step_weather_entry(step).map(|v| format!("Weather entry -> #{v}")),
                 5 => crate::debug::step_weather_cycle(step.clamp(-1, 1)).map(|v| format!("Weather cycle -> #{v}")),
                 6 => crate::debug::step_weather_set(step.clamp(-1, 1)).map(|v| format!("Weather set -> #{v}")),
+                CASH_ITEM => {
+                    let delta: i64 = if act & LEFT != 0 {
+                        -10_000
+                    } else if act & RIGHT != 0 {
+                        10_000
+                    } else if act & UP != 0 {
+                        1_000_000
+                    } else {
+                        -1_000_000
+                    };
+                    crate::debug::add_cash(delta).map(|v| format!("Cash -> ${v}"))
+                }
                 _ => Ok(String::new()),
             };
             s.menu.note = Some(match res {
@@ -343,13 +563,13 @@ fn act_on_debug(s: &mut State, act: u32) {
 
     s.menu.note = None;
     if act & UP != 0 {
-        s.menu.cursor[DEBUG_PAGE] = (at + DEBUG_ITEMS.len() - 1) % DEBUG_ITEMS.len();
+        s.menu.cursor[page] = (local + count - 1) % count;
     } else if act & DOWN != 0 {
-        s.menu.cursor[DEBUG_PAGE] = (at + 1) % DEBUG_ITEMS.len();
+        s.menu.cursor[page] = (local + 1) % count;
     } else if act & (LEFT | PREV_PAGE) != 0 {
-        s.menu.page = (DEBUG_PAGE + TAB_COUNT - 1) % TAB_COUNT;
+        s.menu.page = (page + TAB_COUNT - 1) % TAB_COUNT;
     } else if act & (RIGHT | NEXT_PAGE) != 0 {
-        s.menu.page = (DEBUG_PAGE + 1) % TAB_COUNT;
+        s.menu.page = (page + 1) % TAB_COUNT;
     } else if act & BACK != 0 {
         close(s);
         return;
@@ -475,11 +695,61 @@ fn act_on_debug(s: &mut State, act: u32) {
                 larp_loader::dump_stacks();
                 s.menu.note = Some("Thread stacks dumped to log.".into());
             }
+            CASH_ITEM => {
+                crate::inventory::refresh();
+                s.menu.note = Some("Reading the balances...".into());
+            }
+            SCAN_ITEM => {
+                s.menu.note = Some(match crate::debug::scan_native_tables() {
+                    Ok(msg) | Err(msg) => msg,
+                });
+            }
+            id if id >= TOOL_BASE => {
+                s.menu.note = Some(match crate::trainer::run(id - TOOL_BASE) {
+                    Ok(msg) | Err(msg) => msg,
+                });
+            }
+            id if id >= TOGGLE_BASE => {
+                let label = crate::trainer::TOGGLES[id - TOGGLE_BASE].label;
+                s.menu.note = Some(match crate::trainer::flip(id - TOGGLE_BASE) {
+                    Ok(true) => format!("{label}: on"),
+                    Ok(false) => format!("{label}: off"),
+                    Err(msg) => msg,
+                });
+            }
+            VALUE_ITEM => s.menu.edit = Some(0),
+            WEAPON_ITEM | VEHICLE_ITEM => {
+                let lists = crate::trainer::lists();
+                let (n, last, file) = if at == WEAPON_ITEM {
+                    (lists.weapons.len(), WEAPON_AT.load(std::sync::atomic::Ordering::Relaxed), "weapons.txt")
+                } else {
+                    (lists.vehicles.len(), VEHICLE_AT.load(std::sync::atomic::Ordering::Relaxed), "vehicles.txt")
+                };
+                if !crate::trainer::ready() {
+                    s.menu.note = Some("Weapons and vehicles are off: build 1.0.2.1 only (see the log).".into());
+                } else if n == 0 {
+                    s.menu.note = Some(format!("No list: put {file} in the trainer folder beside bin."));
+                } else {
+                    s.menu.edit = Some(last.min(n - 1));
+                }
+            }
+            NEW_SEARCH_ITEM | NEXT_SEARCH_ITEM | RESULTS_ITEM | SET_RESULTS_ITEM | WATCH_ITEM => {
+                let res = match at {
+                    NEW_SEARCH_ITEM => crate::memtool::new_search(),
+                    NEXT_SEARCH_ITEM => crate::memtool::next_search(),
+                    RESULTS_ITEM => crate::memtool::report(),
+                    SET_RESULTS_ITEM => crate::memtool::set_results(),
+                    _ => crate::memtool::toggle_watch(),
+                };
+                s.menu.note = Some(match res {
+                    Ok(msg) | Err(msg) => msg,
+                });
+            }
             _ => {}
         }
     }
-    let at = s.menu.cursor[DEBUG_PAGE];
-    let top = &mut s.menu.top[DEBUG_PAGE];
+    let at = s.menu.cursor[page];
+    let top = &mut s.menu.top[page];
     if at < *top {
         *top = at;
     } else if at >= *top + VISIBLE {
@@ -584,8 +854,8 @@ fn show(s: &State) {
         column += width;
     }
     rows.push(row(Band::Title, title));
-    if page == DEBUG_PAGE {
-        show_debug(s, rows);
+    if page == DEBUG_PAGE || page == CHEAT_PAGE {
+        show_debug(s, rows, page);
         return;
     }
     let list = on_page(s, page);
@@ -703,9 +973,12 @@ fn show(s: &State) {
     });
 }
 
-fn show_debug(s: &State, mut rows: Vec<Row>) {
-    let at = s.menu.cursor[DEBUG_PAGE].min(DEBUG_ITEMS.len() - 1);
-    let top = s.menu.top[DEBUG_PAGE];
+fn show_debug(s: &State, mut rows: Vec<Row>, page: usize) {
+    let items = page_items(page);
+    let count = items.len();
+    let local = s.menu.cursor[page].min(count - 1);
+    let at = items[local];
+    let top = s.menu.top[page];
     let clock = crate::debug::read_clock();
     let freeze = crate::debug::freeze_time_enabled();
     let weather = crate::debug::read_weather();
@@ -722,18 +995,26 @@ fn show_debug(s: &State, mut rows: Vec<Row>) {
     rows.push(row(
         Band::Plain,
         vec![
-            span(1, "Time, weather, FG, memory, camera, and shader profiler.", Tone::Dim),
-            span(WHEN_AT + 6, format!("{}/{}", at + 1, DEBUG_ITEMS.len()), Tone::Dim),
+            span(
+                1,
+                if page == CHEAT_PAGE {
+                    "1.0.2.1 story mode. Credits: worldsmith by worldsmithh, Kerosene, ViceHook."
+                } else {
+                    "Time, weather, FG, memory, camera, and shader profiler."
+                },
+                Tone::Dim,
+            ),
+            span(WHEN_AT + 6, format!("{}/{}", local + 1, count), Tone::Dim),
         ],
     ));
     rows.push(rule());
 
     for slot in 0..VISIBLE {
-        let idx = top + slot;
-        let Some(item) = DEBUG_ITEMS.get(idx) else {
+        let Some(&idx) = items.get(top + slot) else {
             rows.push(row(Band::Plain, Vec::new()));
             continue;
         };
+        let (label, _, badge) = item_text(idx);
         let selected = idx == at;
         let editing = selected && s.menu.edit.is_some();
         let label_tone = if selected { Tone::Heading } else { Tone::Text };
@@ -833,12 +1114,84 @@ fn show_debug(s: &State, mut rows: Vec<Row>) {
                 None => ("n/a".into(), Tone::Dim),
             },
             17 => ("[Dump]".into(), Tone::Later),
+            CASH_ITEM => match crate::inventory::balances() {
+                Some([cash, bank, ..]) => (format!("${cash} / ${bank}"), Tone::Now),
+                None => ("[Enter: read]".into(), Tone::Later),
+            },
+            SCAN_ITEM => ("[Scan]".into(), Tone::Later),
+            VALUE_ITEM => {
+                let v = crate::memtool::value();
+                match s.menu.edit.filter(|_| editing) {
+                    // The digit being changed, in brackets.
+                    Some(digit) => {
+                        let text = format!("{:010}", v.unsigned_abs());
+                        let at = text.len() - 1 - digit.min(9);
+                        let sign = if v < 0 { "-" } else { "" };
+                        (format!("< {sign}{}[{}]{} >", &text[..at], &text[at..=at], &text[at + 1..]), Tone::Now)
+                    }
+                    None => (v.to_string(), Tone::Value),
+                }
+            }
+            NEW_SEARCH_ITEM | NEXT_SEARCH_ITEM => {
+                if crate::memtool::running() {
+                    ("[searching...]".into(), Tone::Now)
+                } else {
+                    ("[Run]".into(), Tone::Later)
+                }
+            }
+            RESULTS_ITEM => {
+                let n = crate::memtool::found_count();
+                let status = crate::memtool::status();
+                if crate::memtool::running() {
+                    (status, Tone::Now)
+                } else if status.is_empty() {
+                    (format!("{n} found"), Tone::Value)
+                } else {
+                    (format!("{n} found - {status}"), Tone::Value)
+                }
+            }
+            SET_RESULTS_ITEM => ("[Write]".into(), Tone::Later),
+            WATCH_ITEM => {
+                if larp_loader::write_watch_running() {
+                    ("[watching - Enter ends]".into(), Tone::Now)
+                } else {
+                    ("[Start]".into(), Tone::Later)
+                }
+            }
+            WEAPON_ITEM | VEHICLE_ITEM => {
+                let lists = crate::trainer::lists();
+                let names: Vec<&str> = if idx == WEAPON_ITEM {
+                    lists.weapons.iter().map(|w| w.1.as_str()).collect()
+                } else {
+                    lists.vehicles.iter().map(|v| v.1.as_str()).collect()
+                };
+                let last = if idx == WEAPON_ITEM { &WEAPON_AT } else { &VEHICLE_AT };
+                if !crate::trainer::ready() {
+                    ("off".into(), Tone::Fixed)
+                } else if names.is_empty() {
+                    ("no list".into(), Tone::Fixed)
+                } else if editing {
+                    let pick = s.menu.edit.unwrap_or(0).min(names.len() - 1);
+                    (format!("< {} > {}/{}", names[pick], pick + 1, names.len()), Tone::Now)
+                } else {
+                    let pick = last.load(std::sync::atomic::Ordering::Relaxed).min(names.len() - 1);
+                    (format!("[{}]", names[pick]), Tone::Later)
+                }
+            }
+            id if id >= TOOL_BASE => ("[Run]".into(), Tone::Later),
+            id if id >= TOGGLE_BASE => {
+                if crate::trainer::TOGGLES[id - TOGGLE_BASE].is_on() {
+                    ("on".into(), Tone::Now)
+                } else {
+                    ("off".into(), Tone::Value)
+                }
+            }
             _ => (String::new(), Tone::Dim),
         };
         let spans = vec![
-            span(LABEL_AT, item.label, label_tone),
+            span(LABEL_AT, label, label_tone),
             span(VALUE_AT, val_text, val_tone),
-            span(WHEN_AT, item.badge, Tone::Now),
+            span(WHEN_AT, badge, Tone::Now),
         ];
         rows.push(row(
             if selected { Band::Selected } else { Band::Plain },
@@ -847,7 +1200,16 @@ fn show_debug(s: &State, mut rows: Vec<Row>) {
     }
 
     rows.push(rule());
-    let mut about = wrap(DEBUG_ITEMS[at].about, (COLUMNS - 2) as usize);
+    let mut about = wrap(item_text(at).1, (COLUMNS - 2) as usize);
+    // The trainer's tools: what the game last answered, on the last line.
+    if page == CHEAT_PAGE && (at == WEAPON_ITEM || at == VEHICLE_ITEM || at >= TOGGLE_BASE) {
+        let status = crate::trainer::status();
+        if !status.is_empty() {
+            about.truncate(ABOUT_ROWS - 1);
+            about.resize(ABOUT_ROWS - 1, String::new());
+            about.push(format!("Last: {status}"));
+        }
+    }
     about.resize(ABOUT_ROWS, String::new());
     for line in about.into_iter().take(ABOUT_ROWS) {
         rows.push(row(Band::Plain, vec![span(1, line, Tone::Text)]));

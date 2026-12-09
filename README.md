@@ -47,7 +47,7 @@ In accordance with **Section 5 of the GNU General Public License v3.0**:
   - EWMA frame interval smoothing (75% history / 25% latest, clamped `8..67 ms`) and clamped `frame_ms` for stable FSR 3.1 optical flow pacing.
   - Sub-millisecond hybrid sleep + lock-free spin finish in `frame::wait()` and `dlssfg::pacer()` to reduce Windows timer judder on 30 → 60 FPS pacing.
 - **Audio DSP (`dsp_convolution = on`):** Phone calls and reverb go through the audio DSP's convolution. `off` (`LARP_DSP_CONVOLUTION=0`) silences it, and the other side of a phone call is not heard; a sample that is not finite is already replaced by silence in the program.
-- **Release Build Config (`.cargo/config.toml`):** Compiled with `-C target-cpu=native` + Thin LTO.
+- **Release Build Config (`.cargo/config.toml`):** Compiled with `-C target-cpu=x86-64-v3` (AVX2, FMA, BMI2) + Thin LTO. **CPU requirement:** Intel Haswell (4th gen Core, 2013) or newer, AMD Zen (Ryzen) or newer. Earlier releases (0.0.4 and before) were built with `target-cpu=native` and faulted at start (`0xC000001D`) on CPUs without the build PC's AVX-512.
 
 ---
 
@@ -156,6 +156,13 @@ Copy-Item src\target\release\larp.exe bin\larp-diag.exe -Force
 - **[VIctory](https://github.com/Marvisak/VIctory)** — original open-source compatibility layer (`larp`), licensed under **GPL-3.0-or-later**.
 - **[XCL](https://github.com/ivall/xcl)** — reference implementations (GPL-2.0-only).
 - **[Darner](https://git.gtahub.st/TrustNo1/Darner)** — input / mouse aiming hooks (GPL-3.0).
+- **[bandaid](https://github.com/dsvk/bandaid)** — the CPU and frame work cut behind `cpu_tweaks`, `frame_tweaks` and `inplace` (GPL-3.0-or-later).
+
+### Cheat Menu credits (F10 › Cheat Menu, test tools for the 1.0.2.1 build, offline story mode)
+- **worldsmith by worldsmithh** and the worldsmith contributors — its trainer ([github.com/worldsmithh](https://github.com/worldsmithh)) (GPL-3.0-or-later): *Make This Vehicle Yours* and the game-thread hook it runs on are ported from its `garage.rs`, `gamethread.rs`, `game.rs` and `spawn.rs` (`crates/larp-hle/src/inventory.rs`).
+- **[ViceHook](https://github.com/0x000NULL/vicehook)** (MIT, Ethan Aldrich; larp support in [ACDevkit/vicehook](https://github.com/ACDevkit/vicehook)) — how natives are bound, called on the script thread and how async creation tasks are held (`crates/larp-hle/src/trainer.rs`).
+- **[Kerosene](https://github.com/ACDevkit/Kerosene)** (MIT, ACDevkit and contributors) — the wallet and BuckMe through the game's inventory code (after KillianG's mod SDK and letilav0/VISE, MIT), the weapon give, and the natives behind the player, vehicle and world tools. The weapon and vehicle lists in `trainer\` come from its `data\`.
+- Native ids and arguments: the community NativeDB published by [modpapi](https://github.com/modpapi) (CC BY 4.0).
 
 ### Legal & Trademark Notice
 - This project is an **independent, non-commercial, open-source community fork and configuration launcher** intended solely for interoperability, experimentation, and personal use with software you legally own.

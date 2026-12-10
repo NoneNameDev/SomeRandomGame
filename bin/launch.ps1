@@ -16,7 +16,13 @@
 # -Nsight starts nothing: it prints, and writes to logs\nsight-launch.txt, what a GPU profiler that
 # launches the program itself (NVIDIA Nsight Graphics) needs: the executable, its arguments, the working
 # folder and the environment of this run (frame generation off, which a frame capture does not take).
-param([switch]$Intro, [switch]$SeriesS, [switch]$Diag, [switch]$Measure, [switch]$Nsight, [string[]]$Set = @())
+# -Prepare starts no game: with the environment of the run the other arguments describe (options.ini,
+# -SeriesS, -Measure, -Diag, -Set), it translates the shaders and compiles the pipelines the game recorded in
+# cache\ that the caches lack for that environment (larp.exe prepare-shaders --pipelines), so the game's next
+# start with the same arguments does not do it at its menu. -Prepare -Check writes nothing and counts what the
+# caches hold and lack (exit code 2 if they lack anything). The game must not be running. The result is
+# printed; the program's own log lines go to logs\prepare.log.
+param([switch]$Intro, [switch]$SeriesS, [switch]$Diag, [switch]$Measure, [switch]$Nsight, [switch]$Prepare, [switch]$Check, [switch]$Verify, [string[]]$Set = @())
 $ErrorActionPreference = 'Stop'
 $bin = $PSScriptRoot
 $here = Split-Path -Parent $bin
@@ -78,15 +84,24 @@ if ($opt['frame_tweaks'] -eq 'on') {
 if ($opt['inplace'] -eq 'on') { $env:LARP_INPLACE = '1' }
 # The game's threads and the layer's frame threads on one chiplet (third-level cache) of the processor.
 if ($opt['ccd'] -eq 'on') { $env:LARP_CORES = 'ccd' }
+# Ray tracing off: no ray-tracing structures are built and the game's programs that trace rays are not run
+# (as on a card without ray tracing): more frames, flatter light and shadows.
+if ($opt['ray_tracing'] -eq 'off') { $env:LARP_RAY_TRACING = 'off' }
 # DualSense adaptive triggers and lightbar.
 $env:LARP_DS_TRIGGERS = @{ on = '1'; off = '0'; test = '2'; presets = '3' }[$opt['ds_triggers']]
 if ($opt['ds_lightbar'] -ne 'default') { $env:LARP_DS_LIGHTBAR = $opt['ds_lightbar'] }
+# In-game button prompts: auto follows the last device used (xbox, playstation or keys to force one).
+$env:LARP_PROMPTS = $opt['prompts']
 
 $logs = Join-Path $here 'logs'
 New-Item -ItemType Directory -Force $env:LARP_CACHE_DIR, $env:LARP_DATA_DIR, $logs | Out-Null
 $log = Join-Path $logs $(if ($Measure) { 'play-measure.log' } else { 'play.log' })
+# (-Prepare starts no game and leaves the game's logs as they are.)
+if ($Prepare) { $log = Join-Path $logs 'prepare.log' }
 if ($Measure) {
     $env:LARP_CARD_TIMES = '1'
+    # Every kind of work of each report, not the log line's heaviest forty alone.
+    $env:LARP_CARD_TIMES_FILE = Join-Path $logs 'card-times.tsv'
     $env:LARP_FRAME_GENERATION = 'off'
     $env:LARP_LOG = 'info,larp_gpu::host=debug,larp_gpu::reflex=debug'
     Write-Host 'measuring run: frame generation off, card times on, submission waits logged'
@@ -115,6 +130,20 @@ if ($Diag -and (Test-Path (Join-Path $bin 'larp-diag.exe'))) {
     $exe = Join-Path $bin 'larp-diag.exe'
     $env:LARP_LOG = 'info,larp=debug'
     Write-Host 'diagnostics build: larp-diag.exe'
+}
+if ($Check -and -not $Prepare) { throw '-Check goes with -Prepare' }
+if ($Prepare) {
+    # The environment above is the run's; the caches are prepared for it and no game is started.
+    $prep = @('prepare-shaders', '--pipelines')
+    if ($Check) { $prep += '--check' }
+    # Every pipeline made from its stored blob, and compiled again where the driver refuses the blob.
+    if ($Verify) { $prep += '--verify' }
+    Write-Host "prepare: $(Split-Path -Leaf $exe) $($prep -join ' '), for the environment of this launch; no game is started"
+    $p = Start-Process -FilePath $exe -ArgumentList $prep -NoNewWindow -PassThru -RedirectStandardError $log
+    $null = $p.Handle
+    $p.WaitForExit()
+    Write-Host "exit $($p.ExitCode)"
+    exit $p.ExitCode
 }
 if ($Nsight) {
     $env:LARP_FRAME_GENERATION = 'off'

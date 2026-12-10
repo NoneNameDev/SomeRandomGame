@@ -188,8 +188,15 @@ fn client(hwnd: *mut std::ffi::c_void) -> Option<(i32, i32)> {
         .then_some((rect.right, rect.bottom))
 }
 
+/// A client position as a part of the title's interface: of the whole
+/// client area, but for an output whose interface is drawn centred at its
+/// own shape (`crate::settings::ui_rect`), of that part of it.
 fn norm_at(x: i32, y: i32, size: (i32, i32)) -> [f32; 2] {
-    [(x as f32 / size.0 as f32).clamp(0.0, 1.0), (y as f32 / size.1 as f32).clamp(0.0, 1.0)]
+    let [x0, y0, x1, y1] = crate::settings::ui_rect();
+    [
+        ((x as f32 / size.0 as f32 - x0) / (x1 - x0)).clamp(0.0, 1.0),
+        ((y as f32 / size.1 as f32 - y0) / (y1 - y0)).clamp(0.0, 1.0),
+    ]
 }
 
 /// A window message while the mouse is the menus' (`mode` not `None`):

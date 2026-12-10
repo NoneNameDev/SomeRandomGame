@@ -54,6 +54,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/alike.rs"),
         include_str!("emit/bitcode.rs"),
         include_str!("emit/bitcode/opt.rs"),
+        include_str!("emit/bitcode/opt_ext.rs"),
         include_str!("emit/bitcode/pairs.rs"),
         include_str!("emit/by_hash.rs"),
         include_str!("emit/container.rs"),
@@ -63,6 +64,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/intersect.rs"),
         include_str!("emit/levers.rs"),
         include_str!("emit/lower.rs"),
+        include_str!("emit/lower/perm.rs"),
         include_str!("emit/made.rs"),
         include_str!("emit/meshexact.rs"),
         include_str!("emit/mod.rs"),
@@ -93,10 +95,13 @@ pub fn sources() -> &'static [&'static str] {
 /// The switches the translation of a shader reads (`LARP_...`): part of
 /// what a kept translation was made with.
 pub const SWITCHES: &[&str] = &[
+    "LARP_AUTO_ALIKE",
     "LARP_BARRIER_UAV",
     "LARP_BFE_NATIVE",
+    "LARP_CLASS_SHORT",
     "LARP_COLOUR_GUARD",
     "LARP_F16_NATIVE",
+    "LARP_GROUP_FUSE",
     "LARP_JOIN_EDGES",
     "LARP_LEGACY_FAST",
     "LARP_LEGACY_FINITE",
@@ -109,6 +114,8 @@ pub const SWITCHES: &[&str] = &[
     "LARP_MOVREL_WATERFALL",
     "LARP_SHADER_LOOP_LIMIT",
     "LARP_SHADER_OPT",
+    "LARP_SHADER_OPT_EXT",
+    "LARP_SHADER_OPT_EXT_PASSES",
     "LARP_TILE_ALLOC_PATCH",
     "LARP_TILE_BALANCE_CAP",
 ];

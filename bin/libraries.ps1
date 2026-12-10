@@ -65,6 +65,56 @@ function Get-MissingFiles([string]$Bin, $Set) {
     @($Set.files.Keys | Where-Object { -not (Test-Path -LiteralPath (Join-Path $dir $_)) })
 }
 
+# Downloads what is missing of the set $Set into its folder under $Bin, each file checked by its
+# SHA-256 (Streamline's by its archive's). Throws where a download fails or a file is not the one
+# expected; what was already there stays. $Say is called with a line for each step.
+function Install-LibrarySet([string]$Bin, $Set, [scriptblock]$Say = { param($line) Write-Host $line }) {
+    $s = $Set
+    $dir = Join-Path $Bin $s.name
+    $missing = @(Get-MissingFiles $Bin $s)
+    if ($missing.Count -eq 0) { return }
+    # Windows PowerShell 5.1: TLS 1.2 is not on by default there, and its progress display makes
+    # a download many times slower.
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    $ProgressPreference = 'SilentlyContinue'
+    New-Item -ItemType Directory -Force $dir | Out-Null
+    if ($s.archive) {
+        $part = Join-Path $dir 'archive.part'
+        & $Say '  the archive ...'
+        Invoke-WebRequest -Uri $s.archive -OutFile $part -UseBasicParsing
+        $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $part).Hash
+        if ($hash -ne $s.sha256) {
+            Remove-Item -LiteralPath $part
+            throw "the archive is not the file expected (its SHA-256 is $hash)"
+        }
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $zip = [IO.Compression.ZipFile]::OpenRead($part)
+        try {
+            foreach ($f in $missing) {
+                $entry = $zip.Entries | Where-Object { $_.FullName -eq "$($s.inside)$f" } | Select-Object -First 1
+                if (-not $entry) { throw "the archive has no $($s.inside)$f" }
+                [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, (Join-Path $dir $f), $true)
+            }
+        } finally {
+            $zip.Dispose()
+        }
+        Remove-Item -LiteralPath $part
+    } else {
+        foreach ($f in $missing) {
+            $part = Join-Path $dir "$f.part"
+            & $Say "  $f ..."
+            Invoke-WebRequest -Uri "$($s.base)/$f" -OutFile $part -UseBasicParsing
+            $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $part).Hash
+            if ($hash -ne $s.files[$f]) {
+                Remove-Item -LiteralPath $part
+                throw "$f is not the file expected (its SHA-256 is $hash)"
+            }
+            Move-Item -LiteralPath $part -Destination (Join-Path $dir $f) -Force
+        }
+    }
+    & $Say "  in $dir"
+}
+
 # Asks about each set with a file missing and downloads what is missing of those agreed to.
 function Get-UpscalerLibraries([string]$Bin) {
     foreach ($s in Get-LibrarySets) {
@@ -78,52 +128,13 @@ function Get-UpscalerLibraries([string]$Bin) {
         Write-Host "$($s.what) is not in this folder."
         $answer = Read-Host "Download it now from $($s.from) ($($s.size))? [Y/n]"
         if ($answer -match '^\s*n') {
-            Write-Host 'not downloaded; configure.cmd asks again'
+            Write-Host 'not downloaded; configure.cmd or the launcher asks again'
             continue
         }
         try {
-            # Windows PowerShell 5.1: TLS 1.2 is not on by default there, and its progress display makes
-            # a download many times slower.
-            [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-            $ProgressPreference = 'SilentlyContinue'
-            New-Item -ItemType Directory -Force $dir | Out-Null
-            if ($s.archive) {
-                $part = Join-Path $dir 'archive.part'
-                Write-Host '  the archive ...'
-                Invoke-WebRequest -Uri $s.archive -OutFile $part -UseBasicParsing
-                $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $part).Hash
-                if ($hash -ne $s.sha256) {
-                    Remove-Item -LiteralPath $part
-                    throw "the archive is not the file expected (its SHA-256 is $hash)"
-                }
-                Add-Type -AssemblyName System.IO.Compression.FileSystem
-                $zip = [IO.Compression.ZipFile]::OpenRead($part)
-                try {
-                    foreach ($f in $missing) {
-                        $entry = $zip.Entries | Where-Object { $_.FullName -eq "$($s.inside)$f" } | Select-Object -First 1
-                        if (-not $entry) { throw "the archive has no $($s.inside)$f" }
-                        [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, (Join-Path $dir $f), $true)
-                    }
-                } finally {
-                    $zip.Dispose()
-                }
-                Remove-Item -LiteralPath $part
-            } else {
-                foreach ($f in $missing) {
-                    $part = Join-Path $dir "$f.part"
-                    Write-Host "  $f ..."
-                    Invoke-WebRequest -Uri "$($s.base)/$f" -OutFile $part -UseBasicParsing
-                    $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $part).Hash
-                    if ($hash -ne $s.files[$f]) {
-                        Remove-Item -LiteralPath $part
-                        throw "$f is not the file expected (its SHA-256 is $hash)"
-                    }
-                    Move-Item -LiteralPath $part -Destination (Join-Path $dir $f) -Force
-                }
-            }
-            Write-Host "  in $dir"
+            Install-LibrarySet $Bin $s
         } catch {
-            Write-Warning "not downloaded: $($_.Exception.Message). The game runs without it; configure.cmd asks again."
+            Write-Warning "not downloaded: $($_.Exception.Message). The game runs without it; configure.cmd or the launcher's Libraries page downloads it."
         }
     }
 }

@@ -662,6 +662,54 @@ pub struct SettingsManager {
     pub set_slot: usize,
 }
 
+/// The title's own globals for the world LOD scale and the distance made of
+/// it (`larp_hle::settings` `lod_scale_once`): the scale is a f32 that the
+/// title's LOD start-up resets to 1.0 (`vmovups [scale], xmm0` at
+/// +0x1df504d, in the function at +0x1df5040) and a subsystem init to 0.0
+/// (+0x5c7c855), while the layer's `lod_scale` option wanted another value
+/// for the whole session. Its per-frame consumer divides by it. The hold
+/// puts the asked value back. The metres global is written only by the
+/// title's settings apply and never clobbered, so the hold never writes it.
+#[derive(Debug, Clone, Copy)]
+pub struct LodScale {
+    /// Offset in the image of the world LOD scale (a f32).
+    pub scale: usize,
+    /// Offset in the image of the distance made of it (a f32).
+    pub metres: usize,
+}
+
+/// The title's fence wait, `fence_wait(fence, value, desc, mode)`: compares
+/// the fence's value (read through the fence object's vtable slot 12, its
+/// address) with `value` the way the title's default comparison helper does,
+/// and spins until it is reached. `desc` is `{context, compare}`; with no
+/// context and the default helper as the compare, a wait on the value's
+/// address in its place does the same without the spin (`apps/larp`
+/// `hooks.rs` `fence_wait`).
+#[derive(Debug, Clone, Copy)]
+pub struct FenceWait {
+    pub wait: Function,
+    /// Offset in the image of the default comparison helper (the `compare`
+    /// of a plain descriptor).
+    pub default_compare: usize,
+}
+
+/// The title's display modes (`frame_settings_fill_device_cfg` takes the
+/// one of the output setting's size, else the nearest listed, and the title
+/// makes its window, back buffers and UI targets at it): four 16:9 sizes made
+/// at start, then the SDR mode, 16 bytes in the image (width, height, the
+/// refresh rate's numerator and denominator, u32 each) that nothing else
+/// reads. An output the title does not list is listed by writing it over the
+/// SDR mode (`apps/larp` `hooks.rs` `display_mode`).
+#[derive(Debug, Clone, Copy)]
+pub struct DisplayModes {
+    /// Offset in the image of the SDR mode.
+    pub sdr_mode: usize,
+    /// The SDR mode as the image has it, compared before it is written.
+    pub stock: [u32; 4],
+    /// Every size the title lists as it ships, the SDR mode's among them.
+    pub listed: [(u32, u32); 5],
+}
+
 /// The streaming pager's entry points, which the layer's allocator
 /// (`larp_gpu::pager`) replaces whole: every call the rest of the title
 /// makes into the pager for memory, and the readback's destination, which
@@ -1164,6 +1212,16 @@ pub struct Hooks {
     /// `stream_band`).
     pub stream_band: Option<Function>,
     pub settings: Option<SettingsManager>,
+    /// The title's world LOD scale and the metres global beside it, which
+    /// the layer's `lod_scale` option holds (`apps/larp` `hooks.rs`
+    /// `lod_scale`).
+    pub lod_scale: Option<LodScale>,
+    /// The title's fence wait, waited on the fence's address instead of
+    /// spun (`apps/larp` `hooks.rs` `fence_wait`, `LARP_OPT_FENCE_WAIT`).
+    pub fence_wait: Option<FenceWait>,
+    /// The title's display modes, where an output it does not list is
+    /// listed (`apps/larp` `hooks.rs` `display_mode`).
+    pub display_modes: Option<DisplayModes>,
     pub copy_back: Option<CopyBack>,
     pub mip_counts: Option<MipCounts>,
     pub video_planes: Option<VideoPlanes>,
@@ -1608,6 +1666,25 @@ const HOOKS: &[Hooks] = &[Hooks {
         pending_flag_at: 0x2488,
         restart_flag_at: 0x248B,
         set_slot: 0x40,
+    }),
+    // The world LOD scale (a f32, reset to 1.0 at +0x1df504d and zeroed at
+    // +0x5c7c855) and the metres global it is made into. The latter is
+    // never clobbered: the hold does not write it.
+    lod_scale: Some(LodScale { scale: 0x0A15_E200, metres: 0x06B5_20B0 }),
+    fence_wait: Some(FenceWait {
+        // push r15, r14, r13, r12, rsi, rdi, rbp, rbx; sub rsp, 58h.
+        wait: Function {
+            rva: 0x4FB_0AD0,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x58],
+            rip_relative: &[],
+        },
+        default_compare: 0x10_A330,
+    }),
+    // The list is made at +0x5A38910; the SDR mode is 3840x2160 at 60 Hz.
+    display_modes: Some(DisplayModes {
+        sdr_mode: 0x615_C100,
+        stock: [3840, 2160, 60, 1],
+        listed: [(1280, 720), (1664, 936), (1920, 1080), (2560, 1440), (3840, 2160)],
     }),
     copy_back: Some(CopyBack {
         // push rsi, rdi, rbx; sub rsp, 20h.

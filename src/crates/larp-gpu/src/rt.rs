@@ -168,6 +168,8 @@ struct Ready {
     #[cfg(feature = "diagnostics")]
     counts_data: usize,
     copies: Copies,
+    /// [`Asked::Empty`]: no structure is built, and every program traces the empty top level.
+    empty_only: bool,
 }
 
 /// The positions' pool and passes.
@@ -193,7 +195,9 @@ static READY: OnceLock<Option<Ready>> = OnceLock::new();
 
 /// [`Ready`], made at the first ask (from a builder hook, the prebuild's or the structure
 /// memory's detour: no lock of the layer is held there, and making it runs a list of ours);
-/// `None` without the builder's hooks or below ray-tracing tier 1.1.
+/// `None` without the builder's hooks or below ray-tracing tier 1.1, and (made all the same,
+/// for the binds: [`made`]) where the rays run in an empty scene ([`Asked::Empty`]): the builder's
+/// side then goes as without host ray tracing.
 fn ready() -> Option<&'static Ready> {
     if !crate::bvh::hooked() {
         return None;
@@ -210,15 +214,58 @@ fn ready() -> Option<&'static Ready> {
             r
         })
         .as_ref()
+        .filter(|r| !r.empty_only)
 }
 
-/// [`Ready`] if it is made, without making it.
+/// [`Ready`] if it is made, without making it: what a bind needs (the empty top level, the
+/// pool's address, the counters).
 fn made() -> Option<&'static Ready> {
     READY.get().and_then(Option::as_ref)
 }
 
+/// [`made`] where structures are built ([`ready`] without making it): `None` in an empty scene,
+/// where nothing here keeps a record of the title's structures or their memory.
+fn building() -> Option<&'static Ready> {
+    made().filter(|r| !r.empty_only)
+}
+
+/// What `LARP_RAY_TRACING` asks of a card that has host ray tracing.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Asked {
+    /// Unset, or anything else: the title's structures are built and traced.
+    On,
+    /// `off` (or `0`, `empty`): no structure is built, and the programs translated with host
+    /// queries run against the empty top level, so every ray misses. They still write what the
+    /// rest of the frame reads (a shadow term of no occluder, the lighting of a ray that left
+    /// the scene), which a dropped dispatch leaves as it was: stale or never written. For frames
+    /// on a card the builds and traversals are too much for; the picture loses the ray-traced
+    /// shadows and occlusion.
+    Empty,
+    /// `drop`: host ray tracing is not set up, as on a card below tier 1.1: the dispatches of
+    /// those programs are dropped and the picture reads what they never wrote. For comparing.
+    Dropped,
+}
+
+fn asked_of(value: Option<&str>) -> Asked {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("off" | "0" | "empty") => Asked::Empty,
+        Some("drop") => Asked::Dropped,
+        _ => Asked::On,
+    }
+}
+
+fn asked() -> Asked {
+    asked_of(std::env::var("LARP_RAY_TRACING").ok().as_deref())
+}
+
 fn make_ready() -> Option<Ready> {
     let _zone = larp_tracy::zone!("ray tracing: set-up");
+    let asked = asked();
+    if asked == Asked::Dropped {
+        tracing::info!("host ray tracing: not set up (LARP_RAY_TRACING=drop)");
+        return None;
+    }
+    let empty_only = asked == Asked::Empty;
     let host = host()?;
     let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
     // SAFETY: a plain query into a struct of its size.
@@ -239,7 +286,8 @@ fn make_ready() -> Option<Ready> {
     let device = host.device.cast::<ID3D12Device5>().ok()?;
     let decode = pass(&host.device, "packed indices", DECODE, &DECODE_ROOT)?;
     let positions = pass(&host.device, "quantised positions", POSITIONS, &DECODE_ROOT)?;
-    let size = pool_bytes();
+    // An empty scene has no triangles to copy: the pool is only an address the programs bind.
+    let size = if empty_only { POOL_CHUNK } else { pool_bytes() };
     let Some(copies) = make_copies(&host.device, size) else {
         tracing::warn!(
             mb = size >> 20,
@@ -247,7 +295,14 @@ fn make_ready() -> Option<Ready> {
         );
         return None;
     };
-    tracing::info!(mb = size >> 20, "host ray tracing: on, the triangles' positions are copied into a pool");
+    if empty_only {
+        tracing::info!(
+            "host ray tracing: the title's rays run in an empty scene (LARP_RAY_TRACING=off): no structure is built, \
+             every ray misses, and the programs translated with host queries write what a miss gives"
+        );
+    } else {
+        tracing::info!(mb = size >> 20, "host ray tracing: on, the triangles' positions are copied into a pool");
+    }
     let dwords = COUNTS_DWORDS;
     let (counts, data) = host.shared_buffer(crate::hostmem::Pool::RayTracing, u64::from(dwords) * 4)?;
     crate::host::name(&counts, || "host ray tracing counts".into());
@@ -263,6 +318,7 @@ fn make_ready() -> Option<Ready> {
         #[cfg(feature = "diagnostics")]
         counts_data: data as usize,
         copies,
+        empty_only,
     })
 }
 
@@ -826,6 +882,12 @@ struct Structure {
     top: bool,
     /// Built with `ALLOW_UPDATE`.
     updatable: bool,
+    /// The host's build flags it was built with (without `PERFORM_UPDATE`)
+    /// and a signature of its geometries' or instances' layout
+    /// ([`geom_signature`]): an update in place must match both
+    /// ([`update_compatible`]).
+    build_flags: u32,
+    geom_sig: u64,
     /// A top level: the bottom levels alive when it was built (what its instances may name).
     holds: Option<Arc<Holds>>,
     /// A bottom level's copy of its positions, a top level's instance
@@ -1110,7 +1172,7 @@ fn ended(at: u64, gone: Option<Structure>) {
 /// [`SLABS`] and the positions' pool as the structures drop), and no lock of this module is held
 /// where the pager's are taken.
 pub(crate) fn released(at: usize, len: usize) {
-    if made().is_none() || len == 0 {
+    if building().is_none() || len == 0 {
         return;
     }
     let (from, to) = (at as u64, at as u64 + len as u64);
@@ -1160,6 +1222,7 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
         });
         return None;
     };
+    list.note_rt_read();
     let pool = ready.copies.gpu;
     if let Some(title) = title
         && let Some(s) = map().as_ref().and_then(|m| m.get(&title)).filter(|s| s.top)
@@ -1475,7 +1538,7 @@ pub(crate) fn block(size: u64, title: impl FnOnce(u64) -> u64) -> u64 {
 ///
 /// Without host ray tracing nothing here was made, and the title's function runs.
 pub(crate) fn freed(at: u64) -> bool {
-    if at == 0 || made().is_none() {
+    if at == 0 || building().is_none() {
         return true;
     }
     // The title's arena first: its entries take a lock of the title's.
@@ -1797,6 +1860,7 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
         count(hash, P_DROPPED);
         return false;
     }
+    list.note_rt_read();
     H[H_DISPATCHES].fetch_add(1, Ordering::Relaxed);
     // A slot the title wrote with another view since is let go of here.
     let entries: Vec<(u64, u64)> = heap_slots()
@@ -2210,6 +2274,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             return;
         };
         let (from_gpu, top, holds) = (from.gpu, from.top, from.holds.clone());
+        let (build_flags, geom_sig) = (from.build_flags, from.geom_sig);
         // A compacted structure takes updates as its source did (D3D12 keeps in it what an
         // update needs while ALLOW_UPDATE is set, and an update's output needs its input's
         // bytes: the title updates it in place, in the range of the compacted size) and is not
@@ -2247,9 +2312,20 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         } else {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE
         };
-        // SAFETY: an open list; both structures live while the list holds them.
+        // Ahead of the copy: the source, the destination (a block written or
+        // read earlier on this list) and, with a copy of the positions, the
+        // pool it writes.
+        l.note_rt_write();
+        let (pre_targets, pre_len) = pre_copy_uav_targets(
+            &from_resource,
+            &resource,
+            (from_range.is_some() && range.is_some()).then_some(&ready.copies._pool),
+        );
+        let pre_barriers = pre_targets.map(uav_barrier_for);
+        // SAFETY: an open list; both structures (and the pool, which lives as
+        // long as the process) live while the list holds them.
         unsafe {
-            l4.ResourceBarrier(&[uav_barrier_for(&from_resource)]);
+            l4.ResourceBarrier(&pre_barriers[..pre_len]);
             l4.CopyRaytracingAccelerationStructure(gpu, from_gpu, how);
         }
         let mut copied_positions = false;
@@ -2294,6 +2370,8 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 span,
                 top,
                 updatable,
+                build_flags,
+                geom_sig,
                 holds,
                 range,
                 ranges,
@@ -3064,7 +3142,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     let mut descs = Vec::new();
     // Each build's scratch: the title's (a host address) or a range of the layer's buffer (an
     // offset in it, for a rehydrate).
-    let mut scratch_at: Vec<Result<u64, u64>> = Vec::new();
+    // With its bytes, and the bytes of the structure it builds (for the
+    // barriers between builds of one call whose ranges meet).
+    let mut scratch_at: Vec<(Result<u64, u64>, u64, u64)> = Vec::new();
     let mut scratch_len = 0u64;
     // The bottom levels' copies to write (job, range).
     let mut writes: Vec<(usize, Arc<Range>)> = Vec::new();
@@ -3093,15 +3173,18 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 continue;
             }
             // The structure mapped there now (its level, whether it takes updates, its size,
-            // buffer and address, its range of a slab): the map is not locked over the host's
-            // calls below.
-            let mapped = map()
-                .as_ref()
-                .and_then(|m| m.get(&job.dest))
-                .map(|s| (s.top, s.updatable, s.size, s.resource.clone(), s.gpu, s.lease.clone()));
+            // buffer and address, its range of a slab, and the flags and layout it was built
+            // with): the map is not locked over the host's calls below.
+            let mapped = map().as_ref().and_then(|m| m.get(&job.dest)).map(|s| {
+                (s.top, s.updatable, s.size, s.resource.clone(), s.gpu, s.lease.clone(), s.build_flags, s.geom_sig)
+            });
             let mut flags = job.flags;
+            let geom_sig = geom_signature(job.top, job.count, &job.geometries);
             let update = flags & 0x20 != 0;
-            if update && !mapped.as_ref().is_some_and(|s| s.0 == job.top && s.1) {
+            // An update needs the structure there built as it asks: level, flags and layout
+            // (else the host's update is undefined); otherwise it is a full build.
+            if update && !mapped.as_ref().is_some_and(|s| update_compatible((s.0, s.1, s.6, s.7), job.top, flags, geom_sig))
+            {
                 C[C_UPDATE_WITHOUT].fetch_add(1, Ordering::Relaxed);
                 flags &= !0x20;
             }
@@ -3148,7 +3231,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 }
             }
             let need = if updating { info.UpdateScratchDataSizeInBytes } else { info.ScratchDataSizeInBytes };
-            match job.scratch {
+            let scratch_pos = match job.scratch {
                 // (an update the layer makes a full build needs the full build's scratch, more
                 // than the title gave it)
                 Some((_, range)) if need > range => {
@@ -3156,18 +3239,20 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     gone(m, job.dest);
                     continue;
                 }
-                Some((at, _)) => scratch_at.push(Ok(at)),
+                Some((at, _)) => Ok(at),
                 None => {
-                    scratch_at.push(Err(scratch_len));
+                    let offset = scratch_len;
                     scratch_len += need.max(1).next_multiple_of(256);
+                    Err(offset)
                 }
-            }
+            };
             // (a range of a slab keeps its size; an update keeps the structure's)
             let size = match &lease {
                 Some(l) => l.len,
                 None if updating => m.get(&job.dest).map_or(info.ResultDataMaxSizeInBytes, |s| s.size),
                 None => info.ResultDataMaxSizeInBytes,
             };
+            scratch_at.push((scratch_pos, need.max(1), size.max(1)));
             l.keep(&resource);
             let span = job.span.as_ref().map(|s| s.0.clone());
             keep_span(l, &span);
@@ -3238,6 +3323,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     span,
                     top: job.top,
                     updatable: flags & 0x1 != 0,
+                    build_flags: flags & !0x20,
+                    geom_sig,
                     holds,
                     range,
                     ranges,
@@ -3332,6 +3419,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     }
     // SAFETY: an open list; the post-build buffer is new, in the common state.
     unsafe { l4.ResourceBarrier(&before) };
+    l.note_rt_write();
     l.used_pipeline("[layer: host ray-tracing builds]");
     // The copies of the positions, from what the builds read.
     if !writes.is_empty() {
@@ -3344,11 +3432,24 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     unsafe {
         // (the post-build buffer's GPU address: a live buffer)
         let post_gpu = post.as_ref().map_or(0, |p| p.resource.GetGPUVirtualAddress());
-        for ((desc, _, slot), at) in descs.iter_mut().zip(&scratch_at) {
-            desc.ScratchAccelerationStructureData = match *at {
+        // The scratch and structure ranges written since the last UAV barrier of the call: a
+        // build whose scratch (the title may give two builds overlapping scratch) or structure
+        // meets one of them goes behind a barrier, so builds do not race on shared memory.
+        // Disjoint builds take none.
+        let mut active_scratch: Vec<(u64, u64)> = Vec::new();
+        let mut active_dest: Vec<(u64, u64)> = Vec::new();
+        for ((desc, _, slot), &(at, need, dest_size)) in descs.iter_mut().zip(&scratch_at) {
+            let s_addr = match at {
                 Ok(title) => title,
                 Err(offset) => base + offset,
             };
+            let s_range = (s_addr, s_addr.saturating_add(need));
+            let d_addr = desc.DestAccelerationStructureData;
+            let d_range = (d_addr, d_addr.saturating_add(dest_size));
+            if batch_needs_barrier(&mut active_scratch, &mut active_dest, s_range, d_range) {
+                l4.ResourceBarrier(&[uav_barrier()]);
+            }
+            desc.ScratchAccelerationStructureData = s_addr;
             let info = slot.map(|s| D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
                 DestBuffer: post_gpu + 8 * u64::from(s),
                 InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
@@ -3629,6 +3730,70 @@ fn count_instances(described: &[[u32; 16]], table: &[u64], offsets: &[u32]) {
     }
 }
 
+#[inline]
+fn ranges_overlap((a0, a1): (u64, u64), (b0, b1): (u64, u64)) -> bool {
+    a0 < b1 && b0 < a1
+}
+
+/// Whether the next build of a call meets a scratch or structure range written since the
+/// last UAV barrier of the call (then the caller records one first, and the ranges written
+/// since start again from this build's).
+fn batch_needs_barrier(
+    active_scratch: &mut Vec<(u64, u64)>,
+    active_dest: &mut Vec<(u64, u64)>,
+    scratch: (u64, u64),
+    dest: (u64, u64),
+) -> bool {
+    let overlaps = active_scratch.iter().any(|&r| ranges_overlap(scratch, r))
+        || active_dest.iter().any(|&r| ranges_overlap(dest, r));
+    if overlaps {
+        active_scratch.clear();
+        active_dest.clear();
+    }
+    active_scratch.push(scratch);
+    active_dest.push(dest);
+    overlaps
+}
+
+/// Whether a structure there, `(top, updatable, build_flags, geom_sig)`, may be updated in place
+/// (`PERFORM_UPDATE`) by a build of `flags` and layout `geom_sig`: the host requires the level,
+/// the build flags but the update's, and the geometries' count, kinds, flags, formats and counts
+/// (and whether they have a transform), or the instances' count, to be what it was built with.
+#[inline]
+fn update_compatible(existing: (bool, bool, u32, u64), top: bool, flags: u32, geom_sig: u64) -> bool {
+    existing.0 == top && existing.1 && existing.2 == (flags & !0x20) && existing.3 == geom_sig
+}
+
+/// A signature of a structure's geometry or instance layout, for [`update_compatible`]
+/// (addresses are left out: an update may move its buffers).
+fn geom_signature(top: bool, count: u32, geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    top.hash(&mut h);
+    count.hash(&mut h);
+    if !top {
+        geometries.len().hash(&mut h);
+        for d in geometries {
+            d.Type.0.hash(&mut h);
+            d.Flags.0.hash(&mut h);
+            if d.Type == D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES {
+                // SAFETY: a triangle geometry's member.
+                let t = unsafe { d.Anonymous.Triangles };
+                t.VertexFormat.0.hash(&mut h);
+                t.VertexCount.hash(&mut h);
+                t.IndexFormat.0.hash(&mut h);
+                t.IndexCount.hash(&mut h);
+                (t.Transform3x4 != 0).hash(&mut h);
+            } else if d.Type == D3D12_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS {
+                // SAFETY: a box geometry's member.
+                let a = unsafe { d.Anonymous.AABBs };
+                a.AABBCount.hash(&mut h);
+            }
+        }
+    }
+    h.finish()
+}
+
 fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
     D3D12_RESOURCE_BARRIER {
         Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
@@ -3650,6 +3815,26 @@ fn uav_barrier_for(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
             }),
         },
     }
+}
+
+/// The resources, each once, that take a UAV barrier ahead of a structure
+/// copy and the copy of its positions in [`copied`]: always `from`; `dest`
+/// where it is another (a block reused, read or written before on the
+/// list); and `pool` where the positions are copied (the pass writes it).
+fn pre_copy_uav_targets<T: Copy + Eq>(from: T, dest: T, pool: Option<T>) -> ([T; 3], usize) {
+    let mut out = [from; 3];
+    let mut len = 1;
+    if dest != from {
+        out[len] = dest;
+        len += 1;
+    }
+    if let Some(p) = pool
+        && !out[..len].contains(&p)
+    {
+        out[len] = p;
+        len += 1;
+    }
+    (out, len)
 }
 
 // ---- our passes ----
@@ -3943,11 +4128,8 @@ uint index_of(uint k) {
     }
     return ib.Load(ibias + 4u * k);
 }
-float3 placed(float3 p) {
+float3 placed(float3 p, float4 r0, float4 r1, float4 r2) {
     if (transform == 0u) return p;
-    float4 r0 = asfloat(tf.Load4(tbias));
-    float4 r1 = asfloat(tf.Load4(tbias + 16u));
-    float4 r2 = asfloat(tf.Load4(tbias + 32u));
     return float3(dot(r0.xyz, p) + r0.w, dot(r1.xyz, p) + r1.w, dot(r2.xyz, p) + r2.w);
 }
 [numthreads(64, 1, 1)]
@@ -3957,11 +4139,19 @@ void main(uint3 id : SV_DispatchThreadID) {
         outb.Store(4u + 4u * geometry, first);
         if (geometry + 1u == geometries) outb.Store(8u + 4u * geometry, first + triangles);
     }
+    float4 r0 = float4(0.0, 0.0, 0.0, 0.0);
+    float4 r1 = float4(0.0, 0.0, 0.0, 0.0);
+    float4 r2 = float4(0.0, 0.0, 0.0, 0.0);
+    if (transform != 0u && id.x < triangles) {
+        r0 = asfloat(tf.Load4(tbias));
+        r1 = asfloat(tf.Load4(tbias + 16u));
+        r2 = asfloat(tf.Load4(tbias + 32u));
+    }
     uint area = 4u * (geometries + 2u);
     for (uint t = id.x; t < triangles; t += threads) {
-        float3 p0 = placed(vertex(index_of(3u * t)));
-        float3 p1 = placed(vertex(index_of(3u * t + 1u)));
-        float3 p2 = placed(vertex(index_of(3u * t + 2u)));
+        float3 p0 = placed(vertex(index_of(3u * t)), r0, r1, r2);
+        float3 p1 = placed(vertex(index_of(3u * t + 1u)), r0, r1, r2);
+        float3 p2 = placed(vertex(index_of(3u * t + 2u)), r0, r1, r2);
         uint at = area + 36u * (first + t);
         outb.Store3(at, asuint(p0));
         outb.Store3(at + 12u, asuint(p1));
@@ -4998,5 +5188,168 @@ pub(crate) fn report(frames: f64) {
     );
     if !examples.is_empty() {
         tracing::debug!("  host ray tracing, committed hits' samples (lanes since the last report):\n{}", examples.join("\n"));
+    }
+}
+
+#[cfg(test)]
+mod triangles_tests {
+    use super::{D3DCompile, ID3DBlob, PCSTR, TRIANGLES, s};
+
+    /// The transform's three rows are loaded once per thread, before the
+    /// loop over its triangles, and the pass still compiles.
+    #[test]
+    fn triangles_shader_hoists_transform_loads_and_compiles() {
+        let loop_pos = TRIANGLES.find("for (uint t = id.x;").expect("triangle loop present");
+        let (before_loop, in_loop) = TRIANGLES.split_at(loop_pos);
+        assert!(before_loop.contains("if (transform != 0u && id.x < triangles)"));
+        assert_eq!(before_loop.matches("tf.Load4(").count(), 3);
+        assert_eq!(in_loop.matches("tf.Load4(").count(), 0);
+
+        let mut code: Option<ID3DBlob> = None;
+        let mut errors: Option<ID3DBlob> = None;
+        // SAFETY: the source and names live through the call; out pointers ours.
+        let res = unsafe {
+            D3DCompile(
+                TRIANGLES.as_ptr().cast(),
+                TRIANGLES.len(),
+                PCSTR::null(),
+                None,
+                None,
+                s!("main"),
+                s!("cs_5_1"),
+                0,
+                0,
+                &mut code,
+                Some(&mut errors),
+            )
+        };
+        assert!(res.is_ok(), "TRIANGLES shader failed to compile: {res:?}");
+        let blob = code.expect("compiled blob");
+        // SAFETY: a blob D3DCompile returned.
+        assert!(unsafe { blob.GetBufferSize() } > 0);
+    }
+}
+
+#[cfg(test)]
+mod pre_copy_tests {
+    use super::pre_copy_uav_targets;
+
+    #[test]
+    fn pre_copy_uav_targets_includes_dest_and_positions_pool_without_duplicates() {
+        // Two blocks and a copy of the positions: all three.
+        let (targets, len) = pre_copy_uav_targets(1u32, 2, Some(3));
+        assert_eq!(&targets[..len], &[1, 2, 3]);
+        // Two blocks, no copy of the positions.
+        let (targets, len) = pre_copy_uav_targets(1u32, 2, None);
+        assert_eq!(&targets[..len], &[1, 2]);
+        // Source and destination in one block, and the positions.
+        let (targets, len) = pre_copy_uav_targets(1u32, 1, Some(3));
+        assert_eq!(&targets[..len], &[1, 3]);
+        // One block alone.
+        let (targets, len) = pre_copy_uav_targets(1u32, 1, None);
+        assert_eq!(&targets[..len], &[1]);
+    }
+}
+
+#[cfg(test)]
+mod build_order_tests {
+    use super::{batch_needs_barrier, geom_signature, update_compatible};
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RAYTRACING_GEOMETRY_DESC, D3D12_RAYTRACING_GEOMETRY_DESC_0, D3D12_RAYTRACING_GEOMETRY_FLAG_NONE,
+        D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE, D3D12_RAYTRACING_GEOMETRY_FLAGS, D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC,
+        D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT, DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32G32B32_FLOAT,
+    };
+
+    #[test]
+    fn batch_needs_barrier_only_on_scratch_or_dest_overlap() {
+        let mut scratch = Vec::new();
+        let mut dest = Vec::new();
+
+        // Disjoint scratch and structures: no barrier.
+        assert!(!batch_needs_barrier(&mut scratch, &mut dest, (0x1000, 0x2000), (0x10000, 0x11000)));
+        assert!(!batch_needs_barrier(&mut scratch, &mut dest, (0x2000, 0x3000), (0x11000, 0x12000)));
+        assert_eq!(scratch.len(), 2);
+        assert_eq!(dest.len(), 2);
+
+        // Overlapping scratch the title gave: a barrier, and the ranges start again.
+        assert!(batch_needs_barrier(&mut scratch, &mut dest, (0x1800, 0x2800), (0x12000, 0x13000)));
+        assert_eq!(scratch, vec![(0x1800, 0x2800)]);
+        assert_eq!(dest, vec![(0x12000, 0x13000)]);
+
+        // Ranges from before the barrier meet nothing now.
+        assert!(!batch_needs_barrier(&mut scratch, &mut dest, (0x1000, 0x1800), (0x10000, 0x11000)));
+
+        // Overlapping structures (a build and an update of one): a barrier.
+        assert!(batch_needs_barrier(&mut scratch, &mut dest, (0x4000, 0x5000), (0x12800, 0x13800)));
+        assert_eq!(scratch, vec![(0x4000, 0x5000)]);
+        assert_eq!(dest, vec![(0x12800, 0x13800)]);
+    }
+
+    #[test]
+    fn update_compatible_rejects_flag_and_geometry_mismatches() {
+        let make_tri = |vcount, icount, ifmt: DXGI_FORMAT, transform, flags: D3D12_RAYTRACING_GEOMETRY_FLAGS| {
+            D3D12_RAYTRACING_GEOMETRY_DESC {
+                Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+                Flags: flags,
+                Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+                    Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                        Transform3x4: transform,
+                        IndexFormat: ifmt,
+                        VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
+                        IndexCount: icount,
+                        VertexCount: vcount,
+                        IndexBuffer: 0,
+                        VertexBuffer: Default::default(),
+                    },
+                },
+            }
+        };
+
+        let base_geom = [make_tri(100, 300, DXGI_FORMAT_R16_UINT, 0, D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE)];
+        let sig_base = geom_signature(false, 1, &base_geom);
+        let existing = (false, true, 0x05, sig_base); // ALLOW_UPDATE | PREFER_FAST_TRACE
+
+        // The same with PERFORM_UPDATE (0x20).
+        assert!(update_compatible(existing, false, 0x25, sig_base));
+        // Other build flags (fast build for fast trace).
+        assert!(!update_compatible(existing, false, 0x29, sig_base));
+        // Another level, or a structure built without ALLOW_UPDATE.
+        assert!(!update_compatible(existing, true, 0x25, sig_base));
+        assert!(!update_compatible((false, false, 0x05, sig_base), false, 0x25, sig_base));
+        // Any change of counts, formats, flags or a transform's presence.
+        let alts = [
+            [make_tri(101, 300, DXGI_FORMAT_R16_UINT, 0, D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE)],
+            [make_tri(100, 303, DXGI_FORMAT_R16_UINT, 0, D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE)],
+            [make_tri(100, 300, DXGI_FORMAT_R32_UINT, 0, D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE)],
+            [make_tri(100, 300, DXGI_FORMAT_R16_UINT, 0x1000, D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE)],
+            [make_tri(100, 300, DXGI_FORMAT_R16_UINT, 0, D3D12_RAYTRACING_GEOMETRY_FLAG_NONE)],
+        ];
+        for alt in &alts {
+            assert!(!update_compatible(existing, false, 0x25, geom_signature(false, 1, alt)));
+        }
+        // A top level of another instance count.
+        let tlas_sig_10 = geom_signature(true, 10, &[]);
+        let tlas_sig_11 = geom_signature(true, 11, &[]);
+        assert!(update_compatible((true, true, 0x01, tlas_sig_10), true, 0x21, tlas_sig_10));
+        assert!(!update_compatible((true, true, 0x01, tlas_sig_10), true, 0x21, tlas_sig_11));
+    }
+}
+
+#[cfg(test)]
+mod asked_tests {
+    use super::{Asked, asked_of};
+
+    #[test]
+    fn off_is_an_empty_scene_and_drop_is_no_host_ray_tracing() {
+        assert_eq!(asked_of(None), Asked::On);
+        assert_eq!(asked_of(Some("on")), Asked::On);
+        assert_eq!(asked_of(Some("off")), Asked::Empty);
+        assert_eq!(asked_of(Some(" OFF ")), Asked::Empty);
+        assert_eq!(asked_of(Some("0")), Asked::Empty);
+        assert_eq!(asked_of(Some("empty")), Asked::Empty);
+        assert_eq!(asked_of(Some("drop")), Asked::Dropped);
     }
 }

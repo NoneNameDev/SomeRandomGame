@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 
 pub mod opt;
+pub mod opt_ext;
 mod pairs;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -316,6 +317,25 @@ impl Module {
         }
     }
 
+    /// Each `cbufferLoadLegacy` on `handle`, before any clean-up: its constant row, and the
+    /// value added to that row if the row is `row + value` (`None` for a constant row).
+    #[cfg(test)]
+    pub(super) fn cbuffer_rows(&self, handle: V) -> Vec<(i64, Option<V>)> {
+        self.insts.iter().filter_map(|inst| {
+            let Op::Call(func, args) = &inst.op else { return None };
+            if !self.funcs[*func as usize].name.starts_with("dx.op.cbufferLoadLegacy.") || args.get(1) != Some(&handle) {
+                return None;
+            }
+            let row = *args.get(2)?;
+            if let Some(r) = self.int_value(row) {
+                return Some((r, None));
+            }
+            let V::Inst(i) = row else { return None };
+            let Op::Bin(Bin::Add, a, b) = self.insts[i as usize].op else { return None };
+            Some((self.int_value(a)?, Some(b)))
+        }).collect()
+    }
+
     /// Gives constant `old` the content of `new` (both stay valid).
     pub fn replace_const(&mut self, old: V, new: V) {
         if let (V::Const(o), V::Const(n)) = (old, new) {
@@ -478,6 +498,24 @@ impl Module {
     }
     pub fn terminate(&mut self, block: usize, t: Term) {
         self.blocks[block].term = Some(t);
+    }
+
+    /// Gives the call `call` the argument `value` at `n` (0: the first, a
+    /// `dx.op`'s opcode) and the member read `member` of its result the
+    /// member `index`: a load whose place is known only once the rest of the
+    /// module is made (`Lower::fuse_settle`). Types are the caller's to keep.
+    pub fn place_load(&mut self, call: V, n: usize, value: V, member: V, index: u32) {
+        let (V::Inst(c), V::Inst(m)) = (call, member) else {
+            panic!("a load to place that is no instruction")
+        };
+        match &mut self.insts[c as usize].op {
+            Op::Call(_, args) => args[n] = value,
+            op => panic!("a load to place that is {op:?}"),
+        }
+        match &mut self.insts[m as usize].op {
+            Op::Extract(agg, at) if *agg == call => *at = index,
+            op => panic!("a member read to place that is {op:?}"),
+        }
     }
 
     /// How `block` ends, once it does.

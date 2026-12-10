@@ -127,6 +127,166 @@ impl PadState {
     }
 }
 
+/// The kind of device the player used last, for prompts that follow it
+/// (`LARP_PROMPTS=auto`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LastInput {
+    /// A key that presses the pad, a mouse button or the wheel, or a
+    /// deliberate mouse movement (mouse and keyboard on).
+    KeyboardMouse,
+    /// A host pad that is not a PlayStation pad (or one XInput reads).
+    Pad,
+    /// A DualSense or DualShock 4 (a Sony pad SDL reads).
+    PlayStationPad,
+}
+
+/// [`LastInput`] as a number; 0 until anything is used.
+static LAST_INPUT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+impl LastInput {
+    const fn code(self) -> u8 {
+        match self {
+            Self::KeyboardMouse => 1,
+            Self::Pad => 2,
+            Self::PlayStationPad => 3,
+        }
+    }
+
+    const fn from_code(code: u8) -> Option<Self> {
+        match code {
+            1 => Some(Self::KeyboardMouse),
+            2 => Some(Self::Pad),
+            3 => Some(Self::PlayStationPad),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) fn note_input(input: LastInput) {
+    LAST_INPUT.store(input.code(), Ordering::Relaxed);
+}
+
+/// The kind of device the player used last; `None` until any is used.
+pub fn last_input() -> Option<LastInput> {
+    LastInput::from_code(LAST_INPUT.load(Ordering::Relaxed))
+}
+
+/// Host slots with a pad at the last poll, and those of them that are
+/// PlayStation pads (set by `sdl` as it opens and closes them), a bit each.
+static PADS_THERE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static PLAYSTATION_SLOTS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Marks host slot `slot` as holding a PlayStation pad, or not.
+fn set_playstation_slot(slot: usize, playstation: bool) {
+    let bit = 1u8 << slot;
+    if playstation {
+        PLAYSTATION_SLOTS.fetch_or(bit, Ordering::Relaxed);
+    } else {
+        PLAYSTATION_SLOTS.fetch_and(!bit, Ordering::Relaxed);
+    }
+}
+
+/// Whether a host pad was connected at the last poll; `false` before the
+/// title asks for its input.
+pub fn pad_connected() -> bool {
+    PADS_THERE.load(Ordering::Relaxed) != 0
+}
+
+/// Whether a PlayStation pad was connected at the last poll.
+pub fn playstation_pad_connected() -> bool {
+    PADS_THERE.load(Ordering::Relaxed) & PLAYSTATION_SLOTS.load(Ordering::Relaxed) != 0
+}
+
+/// Notes what a poll saw used: a host pad pressed (a PlayStation pad's
+/// slot by its kind), then the keys when they press the pad (`typing`).
+/// Keys go last, as the title reads them over the pad.
+fn note_used(pads: &[Option<PadState>; PADS], typing: bool) {
+    let there = pads.iter().enumerate().filter(|(_, p)| p.is_some()).fold(0u8, |all, (slot, _)| all | 1 << slot);
+    PADS_THERE.store(there, Ordering::Relaxed);
+    let playstation = PLAYSTATION_SLOTS.load(Ordering::Relaxed);
+    if let Some((slot, _)) = pads.iter().enumerate().find(|(_, p)| p.is_some_and(|p| p.pressed())) {
+        note_input(if playstation & 1 << slot != 0 { LastInput::PlayStationPad } else { LastInput::Pad });
+    }
+    if typing {
+        note_input(LastInput::KeyboardMouse);
+    }
+}
+
+/// The fewest counts one mouse movement (a raw packet, or the cursor's
+/// displacement over a poll) moves for the mouse to count as used: a nudged
+/// desk does not switch the prompts.
+const DELIBERATE_MOTION_COUNTS: i32 = 4;
+
+/// A mouse movement of `dx`, `dy` counts, while mouse and keyboard is on:
+/// noted as used when deliberate.
+pub(crate) fn note_mouse_motion(dx: i32, dy: i32) {
+    if deliberate_motion(dx, dy) && mnk::enabled() {
+        note_input(LastInput::KeyboardMouse);
+    }
+}
+
+fn deliberate_motion(dx: i32, dy: i32) -> bool {
+    dx.saturating_abs().saturating_add(dy.saturating_abs()) >= DELIBERATE_MOTION_COUNTS
+}
+
+/// Mouse and keyboard is on (`bindings.ini`, `LARP_MNK_BINDINGS`).
+pub fn mnk_enabled() -> bool {
+    mnk::enabled()
+}
+
+/// The keys mouse and keyboard binds to each pad control, first choice
+/// first, for the key-cap prompts; empty while it is off.
+pub fn bound_keys() -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
+    mnk::bound_keys()
+}
+
+#[cfg(test)]
+mod last_input_tests {
+    use super::{LastInput, PADS, PadState};
+
+    #[test]
+    fn each_last_device_kind_reads_back_and_nothing_used_reads_as_none() {
+        for input in [LastInput::Pad, LastInput::KeyboardMouse, LastInput::PlayStationPad] {
+            assert_eq!(LastInput::from_code(input.code()), Some(input));
+        }
+        assert_eq!(LastInput::from_code(0), None);
+    }
+
+    #[test]
+    fn a_pressed_pad_is_noted_by_its_kind_and_keys_go_over_it() {
+        use super::{last_input, note_used, set_playstation_slot};
+        let pressed = PadState { buttons: super::A, ..Default::default() };
+        let mut pads: [Option<PadState>; PADS] = [None; PADS];
+        pads[1] = Some(PadState::default());
+        pads[2] = Some(pressed);
+        set_playstation_slot(2, true);
+        note_used(&pads, false);
+        assert_eq!(last_input(), Some(LastInput::PlayStationPad));
+        assert!(super::playstation_pad_connected() && super::pad_connected());
+        set_playstation_slot(2, false);
+        note_used(&pads, false);
+        assert_eq!(last_input(), Some(LastInput::Pad));
+        note_used(&pads, true);
+        assert_eq!(last_input(), Some(LastInput::KeyboardMouse));
+        // A pad at rest changes nothing.
+        pads[2] = Some(PadState::default());
+        note_used(&pads, false);
+        assert_eq!(last_input(), Some(LastInput::KeyboardMouse));
+        note_used(&[None; PADS], false);
+        assert!(!super::pad_connected());
+    }
+
+    #[test]
+    fn only_a_deliberate_mouse_movement_counts() {
+        use super::deliberate_motion;
+        assert!(!deliberate_motion(0, 0));
+        assert!(!deliberate_motion(1, -2));
+        assert!(deliberate_motion(2, -2));
+        assert!(deliberate_motion(-4, 0));
+        assert!(deliberate_motion(i32::MIN, i32::MIN));
+    }
+}
+
 /// A pad of the host's (not the script, not the keyboard) has pressed
 /// something since the start.
 static HOST_PAD_USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -672,6 +832,9 @@ impl Hub {
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
         let (pad, keys) = held_at_menu(menu_input(merged(&pads), perf_key(keys)));
+        // The keys press the pad with mouse and keyboard on, or as the
+        // stand-in pad until a host pad is used (`State::poll`).
+        note_used(&pads, !keys.is_empty() && (mnk::enabled() || !HOST_PAD_USED.load(Ordering::Relaxed)));
         let events = self.state().poll(&self.devices, pad, keys);
         stats::polled();
         self.deliver(events);

@@ -308,6 +308,67 @@ impl LoadedImage {
         Ok(Some(original))
     }
 
+    /// Whether the `len` bytes at `rva` lie in an executable section;
+    /// `None` when no one section holds them.
+    fn in_code(&self, rva: u32, len: u32) -> Option<bool> {
+        const SCN_MEM_EXECUTE: u32 = 0x2000_0000;
+        let end = rva.checked_add(len)?;
+        self.info
+            .sections
+            .iter()
+            .find(|section| {
+                let section_end = section.rva.checked_add(section.virtual_size);
+                rva >= section.rva && section_end.is_some_and(|section_end| end <= section_end)
+            })
+            .map(|section| section.characteristics & SCN_MEM_EXECUTE != 0)
+    }
+
+    fn pointer_slot(&self, rva: u32) -> Result<*mut usize, SlotError> {
+        if !rva.checked_add(8).is_some_and(|end| end <= self.info.size_of_image) {
+            return Err(SlotError::OutsideImage { rva });
+        }
+        if !rva.is_multiple_of(8) {
+            return Err(SlotError::Misaligned { rva });
+        }
+        if self.in_code(rva, 8) != Some(false) {
+            return Err(SlotError::NotData { rva });
+        }
+        Ok((self.base() + rva as usize) as *mut usize)
+    }
+
+    /// The address of the code at `rva`, in a code section.
+    pub fn code_address(&self, rva: u32) -> Result<usize, SlotError> {
+        if rva >= self.info.size_of_image {
+            return Err(SlotError::OutsideImage { rva });
+        }
+        if self.in_code(rva, 1) != Some(true) {
+            return Err(SlotError::NotCode { rva });
+        }
+        Ok(self.base() + rva as usize)
+    }
+
+    /// The pointer in the slot at `rva` (a data section's), read before a
+    /// hook is placed there.
+    ///
+    /// # Safety
+    /// No title thread runs yet, and the slot's page is readable.
+    pub unsafe fn read_pointer(&self, rva: u32) -> Result<usize, SlotError> {
+        let slot = self.pointer_slot(rva)?;
+        // SAFETY: inside the image, in a data section, aligned; per the caller.
+        Ok(unsafe { slot.read_volatile() })
+    }
+
+    /// Puts `pointer` in the slot at `rva` (a data section's), for a hook
+    /// placed before the title runs.
+    ///
+    /// # Safety
+    /// No title thread runs yet.
+    pub unsafe fn write_pointer(&self, rva: u32, pointer: usize) -> Result<(), SlotError> {
+        let slot = self.pointer_slot(rva)?;
+        // SAFETY: inside the image, in a data section, aligned; per the caller.
+        unsafe { write_slot(slot, rva, pointer) }
+    }
+
     /// Protects and restores each slot on its own: import tables can sit in
     /// sections with different protections (delay-load tables in `.didat`).
     fn write_slots(&self, slots: &[(u32, usize)]) -> Result<()> {
@@ -458,4 +519,39 @@ impl LoadedImage {
         // SAFETY: guaranteed by the caller.
         unsafe { FreeLibrary(self.module) };
     }
+}
+
+/// Why an address in an image could not be used for a hook.
+#[derive(Debug, thiserror::Error)]
+pub enum SlotError {
+    #[error("{rva:#x} is outside the image")]
+    OutsideImage { rva: u32 },
+    #[error("the pointer slot at {rva:#x} is not 8-byte aligned")]
+    Misaligned { rva: u32 },
+    #[error("the pointer slot at {rva:#x} is not in a data section")]
+    NotData { rva: u32 },
+    #[error("{rva:#x} is not in a code section")]
+    NotCode { rva: u32 },
+    #[error("the page of the slot at {rva:#x} could not be made writable: {error}")]
+    Unwritable { rva: u32, error: std::io::Error },
+}
+
+/// Writes `value` into the image's pointer slot at `slot` (`rva`), its
+/// page made writable for the write and its protection restored after.
+///
+/// # Safety
+/// `slot` is an aligned pointer slot of a mapped image that no thread reads
+/// or writes meanwhile.
+unsafe fn write_slot(slot: *mut usize, rva: u32, value: usize) -> Result<(), SlotError> {
+    let mut old = 0;
+    // SAFETY: eight bytes of the image, per the caller.
+    if unsafe { VirtualProtect(slot as *const c_void, 8, PAGE_READWRITE, &mut old) } == 0 {
+        return Err(SlotError::Unwritable { rva, error: std::io::Error::last_os_error() });
+    }
+    // SAFETY: now writable, aligned, per the caller.
+    unsafe { slot.write_volatile(value) };
+    let mut ignored = 0;
+    // SAFETY: restoring the protection just changed.
+    unsafe { VirtualProtect(slot as *const c_void, 8, old, &mut ignored) };
+    Ok(())
 }

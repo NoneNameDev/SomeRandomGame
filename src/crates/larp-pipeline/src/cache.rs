@@ -57,7 +57,10 @@ impl Cache {
     pub fn open(root: impl Into<PathBuf>) -> Result<Self> {
         let root = root.into();
         larp_core::ensure_outside_repo(&root)?;
-        std::fs::create_dir_all(&root).with_context(|| format!("creating {}", root.display()))?;
+        // (Nothing is made while the stores only read, `pack::set_read_only`.)
+        if !crate::pack::read_only() {
+            std::fs::create_dir_all(&root).with_context(|| format!("creating {}", root.display()))?;
+        }
         let pack = if pack_cache_enabled() {
             match PackStore::open(root.join("shaders.lpc")) {
                 Ok(store) => Some(Arc::new(store)),
@@ -113,6 +116,15 @@ impl Cache {
             return Ok(output);
         }
 
+        if crate::pack::read_only() {
+            // As it lies: an entry there is read, another converted and not kept.
+            if !force_replace && let Ok(bytes) = std::fs::read(self.path_for(&key)) {
+                return Ok(bytes);
+            }
+            return converter
+                .convert(input)
+                .with_context(|| format!("converter {} v{}", converter.id(), converter.version()));
+        }
         if force_replace {
             let _ = std::fs::remove_file(self.path_for(&key));
         }

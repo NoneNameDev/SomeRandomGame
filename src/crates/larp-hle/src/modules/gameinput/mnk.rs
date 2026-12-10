@@ -320,6 +320,85 @@ pub(crate) fn enabled() -> bool {
     config().is_some()
 }
 
+/// The keys `bindings.ini` binds to each pad control, in the file's order,
+/// for the key-cap prompts (`larp_game::prompts::use_bound_keys`); empty
+/// while mouse and keyboard is off. The right stick's directions hold the
+/// Look keys alone: with none, the prompts picture the mouse.
+pub(crate) fn bound_keys() -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
+    config().map(bound_keys_of).unwrap_or_default()
+}
+
+fn bound_keys_of(b: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
+    use larp_core::pad::PadControl as C;
+    let keys = |bit: u32| {
+        let mut found: Vec<u8> = Vec::new();
+        for &(vk, _) in b.buttons.iter().filter(|(_, bound)| *bound == bit) {
+            if !found.contains(&vk) {
+                found.push(vk);
+            }
+        }
+        found
+    };
+    // `AXES`' order.
+    let axis = |index: usize| {
+        let mut found = b.axes[index].clone();
+        found.dedup();
+        found
+    };
+    vec![
+        (C::Menu, keys(MENU)),
+        (C::View, keys(VIEW)),
+        (C::A, keys(A)),
+        (C::B, keys(B)),
+        (C::X, keys(X)),
+        (C::Y, keys(Y)),
+        (C::Up, keys(UP)),
+        (C::Down, keys(DOWN)),
+        (C::Left, keys(LEFT)),
+        (C::Right, keys(RIGHT)),
+        (C::LeftShoulder, keys(LEFT_SHOULDER)),
+        (C::RightShoulder, keys(RIGHT_SHOULDER)),
+        (C::LeftStick, keys(LEFT_STICK)),
+        (C::RightStick, keys(RIGHT_STICK)),
+        (C::LeftTrigger, axis(0)),
+        (C::RightTrigger, axis(1)),
+        (C::LeftStickLeft, axis(2)),
+        (C::LeftStickRight, axis(3)),
+        (C::LeftStickDown, axis(4)),
+        (C::LeftStickUp, axis(5)),
+        (C::RightStickLeft, axis(6)),
+        (C::RightStickRight, axis(7)),
+        (C::RightStickDown, axis(8)),
+        (C::RightStickUp, axis(9)),
+    ]
+}
+
+#[cfg(test)]
+mod bound_keys_tests {
+    use larp_core::pad::PadControl as C;
+
+    #[test]
+    fn each_control_gets_its_bound_keys_in_the_files_order() {
+        let file = "Sensitivity = 0.135\nNativeAim = 1\nMoveUp = W\nMoveDown = S\nMoveLeft = A\nMoveRight = D\n\
+                    Sprint = Shift\nRT = Mouse1\nLT = Mouse2\nA = Enter\nB = R, Backspace\nX = Space\nY = F\n\
+                    LB = Tab\nRB = Q\nLS = Ctrl\nRS = Mouse3\nMenu = Esc\nView = V\nDpadUp = Up, WheelUp\n";
+        let bound = super::bound_keys_of(&super::parse(file).unwrap());
+        let of = |control| bound.iter().find(|(c, _)| *c == control).map(|(_, keys)| keys.clone()).unwrap();
+        assert_eq!(bound.len(), C::ALL.len());
+        assert!(C::ALL.iter().all(|c| bound.iter().any(|(b, _)| b == c)));
+        assert_eq!(of(C::B), [b'R', 0x08]);
+        assert_eq!(of(C::RightTrigger), [1]);
+        assert_eq!(of(C::LeftTrigger), [2]);
+        assert_eq!(of(C::RightStick), [4]);
+        assert_eq!(of(C::LeftStick), [0x11]);
+        assert_eq!(of(C::LeftStickUp), [b'W']);
+        assert_eq!(of(C::LeftStickLeft), [b'A']);
+        assert_eq!(of(C::Up), [0x26, super::WHEEL_UP]);
+        // No Look keys: the right stick is the mouse.
+        assert!(of(C::RightStickUp).is_empty());
+    }
+}
+
 /// The cursor is hidden: mouse and keyboard on, F10 closed, the cursor held
 /// at the window's centre for the look.
 pub(crate) fn hides_cursor() -> bool {
@@ -444,6 +523,7 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<PadState> {
     } else if elapsed >= Duration::from_millis(8) {
         let displacement = recenter(hwnd, m.centered);
         let delta = if m.centered { displacement.unwrap_or_default() } else { [0, 0] };
+        super::note_mouse_motion(delta[0], delta[1]);
         m.centered = displacement.is_some();
         m.update_look(delta, now, elapsed, b.sensitivity);
         m.last = Some(now);
@@ -594,6 +674,14 @@ static SWALLOWED: AtomicU32 = AtomicU32::new(0);
 pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> Option<isize> {
     if !enabled() {
         return None;
+    }
+    if !MENU_OPEN.load(Relaxed)
+        && matches!(
+            message,
+            wm::WM_LBUTTONDOWN | wm::WM_RBUTTONDOWN | wm::WM_MBUTTONDOWN | wm::WM_XBUTTONDOWN | wm::WM_MOUSEWHEEL
+        )
+    {
+        super::note_input(super::LastInput::KeyboardMouse);
     }
     crate::mouselook::window_message(hwnd, message, lparam);
     // The title's menus and map: the cursor shows and is theirs.

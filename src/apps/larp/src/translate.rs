@@ -82,6 +82,12 @@ struct Tally {
     /// accesses (`emit::HostShader::lds_meetings`), and their meetings made and left out.
     lds_split: usize,
     lds_meetings: [usize; 2],
+    /// `LARP_GROUP_FUSE`: compute programs emitted whose host thread group runs several
+    /// console groups (`emit::group_fuse`), by the console group's threads (32, 64); and
+    /// those of 32 or 64 threads a group that keep a host group to each, by why
+    /// ([`UNFUSED`]).
+    fused: [usize; 2],
+    unfused: [usize; 6],
     /// Reason → programs stopped by it, and the first one.
     failed: BTreeMap<String, (usize, String)>,
     /// With `--list`: one line per program and outcome.
@@ -151,6 +157,12 @@ impl Tally {
         self.lds_split += other.lds_split;
         self.lds_meetings[0] += other.lds_meetings[0];
         self.lds_meetings[1] += other.lds_meetings[1];
+        for (n, o) in self.fused.iter_mut().zip(other.fused) {
+            *n += o;
+        }
+        for (n, o) in self.unfused.iter_mut().zip(other.unfused) {
+            *n += o;
+        }
         for (k, n) in other.exports {
             *self.exports.entry(k).or_default() += n;
         }
@@ -160,6 +172,17 @@ impl Tally {
         }
     }
 }
+
+/// Why a compute program of 32 or 64 threads a group keeps a host group to each console
+/// group with `LARP_GROUP_FUSE` on (`Tally::unfused`).
+const UNFUSED: [&str; 6] = [
+    "with group memory",
+    "with a group barrier",
+    "without room in their user data",
+    "as lane pairs",
+    "replaced by our own code",
+    "other",
+];
 
 /// The optional checks after emission, one set per thread.
 struct Checks {
@@ -300,6 +323,19 @@ pub fn run(
          LDS accesses: {} meetings made, {} left out where no LDS write lies since they met (listed with --list)",
         t.lds_split, t.lds_meetings[0], t.lds_meetings[1]
     );
+    if emit::group_fuse() {
+        let why: Vec<String> = UNFUSED.iter().zip(t.unfused).map(|(why, n)| format!("{n} {why}")).collect();
+        println!(
+            "group fuse   {} compute programs whose host thread group of {} threads runs several console groups \
+             ({} of 32 threads, {} of 64; listed with --list); {} of 32 or 64 threads keep a host group to each: {}",
+            t.fused[0] + t.fused[1],
+            emit::FUSED_THREADS,
+            t.fused[0],
+            t.fused[1],
+            t.unfused.iter().sum::<usize>(),
+            why.join(", ")
+        );
+    }
     let [_, refused, untranslated] = shader_replace::counts();
     println!(
         "replaced     {} programs by our own code; {refused} replacements refused, {untranslated} for programs that do not translate",
@@ -528,6 +564,8 @@ fn translate_program(
                         *counter(t, p.stage, 1) += 1;
                         emitted = true;
                         save_translation(hash, p.stage, &shader.dxil);
+                        // (`LARP_GROUP_FUSE`: what the switch made of it)
+                        let fuse = emit::group_fuse_lowered();
                         // Kills whose killed lanes go on with their quad.
                         let [by_quad, on] = emit::live_quads_lowered();
                         if by_quad + on > 0 {
@@ -558,6 +596,29 @@ fn translate_program(
                             t.replaced += 1;
                             if t.list {
                                 t.lines.push(format!("{}  replaced by {}", label(), file.display()));
+                            }
+                        }
+                        if let Some(fuse) = fuse {
+                            use emit::FuseRefusal as No;
+                            match (fuse.refused, replaced.is_some()) {
+                                (None, false) => {
+                                    t.fused[usize::from(fuse.threads != 32)] += 1;
+                                    if t.list {
+                                        t.lines.push(format!(
+                                            "{}  a host thread group runs {} console groups of {} threads",
+                                            label(),
+                                            emit::FUSED_THREADS / fuse.threads.max(1),
+                                            fuse.threads
+                                        ));
+                                    }
+                                }
+                                // (the replacement's code runs a host group to each)
+                                (None, true) => t.unfused[4] += 1,
+                                (Some(No::GroupMemory), _) => t.unfused[0] += 1,
+                                (Some(No::Barrier), _) => t.unfused[1] += 1,
+                                (Some(No::NoRoom), _) => t.unfused[2] += 1,
+                                (Some(No::LanePairs), _) => t.unfused[3] += 1,
+                                (Some(No::Other), _) => t.unfused[5] += 1,
                             }
                         }
                         check(shader, t, checks, label);

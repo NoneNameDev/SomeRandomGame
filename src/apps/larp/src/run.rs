@@ -30,6 +30,9 @@ pub fn run(
     }
 
     let images = cfg.cache_subdir("images")?;
+    // The caches are this run's until it ends: `larp prepare-shaders` does not write them
+    // meanwhile, and this run does not start while it does (`crate::prepare`).
+    let _cache_lock = crate::prepare::lock_for_run(&cfg.cache_dir)?;
     larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     // Our replacement shaders, before the title starts.
     larp_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
@@ -138,6 +141,10 @@ pub fn run(
     crate::subrender::recording_threads(&hash, image.base());
     bvh_builder(&image, &hash)?;
     crate::hooks::constant_uploads(&hash, image.base());
+    crate::hooks::fence_wait(&hash, image.base());
+    // An output size the title does not list, listed before the back
+    // buffers' budget is sized from it (or a listed one in its place).
+    crate::hooks::display_mode(&hash, image.base());
     crate::hooks::capacities(&hash, image.base());
     crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20)).map_err(anyhow::Error::msg)?;
@@ -151,9 +158,12 @@ pub fn run(
     crate::hooks::descriptor_tables(&hash, image.base());
     crate::hooks::wcheap_final(&hash, image.base());
     dlss(&hash, &image)?;
+    // After `dlss`, which may make the run's output another size.
+    crate::hooks::display_report();
     crate::hooks::view_pool_free(&hash, image.base());
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
+    crate::hooks::lod_scale(&hash, image.base());
     larp_hle::debug::init(image.base(), image.info().size_of_image as usize);
     // The F10 Debug tab's weapon and vehicle tools: the title's natives bound and PLAYER_PED_ID detoured,
     // before the title runs (build 1.0.2.1 only; LARP_TEST_TOOLS=0 for none).
@@ -166,6 +176,8 @@ pub fn run(
     crate::hooks::speech(&hash, image.base());
     crate::hooks::video_planes(&hash, image.base());
     crate::heap_events::heap_events(&hash, image.base());
+    // The button prompts the title shows (`LARP_PROMPTS`): a hook on its UI movies, before it runs.
+    button_prompts(&image, &hash);
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
@@ -338,6 +350,176 @@ fn hook_upscaler(hash: &str, image: &larp_loader::LoadedImage) -> Result<bool> {
 fn diagnostics() {
     larp_loader::dump_stacks_on_schedule();
     larp_hle::modules::audio::timing_probe();
+}
+
+/// The button prompts (`larp_game::prompts`), from `LARP_PROMPTS`:
+/// - `auto` (the default; unset, empty or unknown too): prompts follow the last
+///   device used, prompts already on screen included: key caps after a key that
+///   presses the pad, a mouse button, the wheel or a deliberate mouse movement;
+///   PlayStation symbols after a DualSense or DualShock 4 (a Sony pad SDL
+///   reads); the title's Xbox pictures after another pad. Until anything is
+///   used, as a pad connected says ([`start_prompt_style`]).
+/// - `playstation` (`ps`, `dualsense`): always PlayStation symbols.
+/// - `keys` (`keycaps`, `keyboard`, `kb`): always key caps.
+/// - `xbox`: the title's own Xbox pictures, no hook placed.
+///
+/// Key caps name the keys `bindings.ini` binds when mouse and keyboard is on,
+/// else the stand-in pad's keys (`larp_core::pad::fallback_key`). Only in the
+/// build the hook's offsets are known for (`larp_game::prompts::offsets`).
+fn button_prompts(image: &larp_loader::LoadedImage, hash: &str) {
+    use larp_game::prompts::{Style, hook::Pick};
+    use larp_hle::modules::gameinput;
+    let (styles, pick, label): (Vec<Style>, Pick, &str) =
+        match prompts_asked(std::env::var_os("LARP_PROMPTS").as_deref()) {
+            PromptsAsked::Xbox => {
+                println!("prompts        Xbox pictures (LARP_PROMPTS=xbox): the title's own");
+                return;
+            }
+            PromptsAsked::Forced(style) => (
+                vec![style],
+                Box::new(move || Some(style)),
+                match style {
+                    Style::PlayStation => "PlayStation symbols",
+                    Style::KeyCaps => "keyboard key caps",
+                },
+            ),
+            PromptsAsked::Auto => (
+                vec![Style::KeyCaps, Style::PlayStation],
+                Box::new(|| {
+                    follow_last_input(
+                        gameinput::last_input(),
+                        start_prompt_style(gameinput::playstation_pad_connected(), gameinput::pad_connected()),
+                    )
+                }),
+                "following the last device used",
+            ),
+        };
+    let Some(offsets) = larp_game::prompts::offsets(hash) else {
+        println!("prompts        {label}: not placed, no offsets for this build (Xbox pictures)");
+        return;
+    };
+    if styles.contains(&Style::KeyCaps) && gameinput::mnk_enabled() {
+        larp_game::prompts::use_bound_keys(gameinput::bound_keys());
+    }
+    // SAFETY: the mapped, bound image of the build the offsets are for; no title thread runs yet.
+    match unsafe { larp_game::prompts::hook::install(image, offsets, styles, pick) } {
+        Ok(()) => println!("prompts        {label}: hook placed"),
+        Err(refused) => println!("prompts        {label}: not placed, {refused} (Xbox pictures)"),
+    }
+}
+
+/// What `LARP_PROMPTS` asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PromptsAsked {
+    /// `auto`, and unset, empty or unknown: follow the last device used.
+    Auto,
+    /// `xbox`: the title's own prompts.
+    Xbox,
+    /// `playstation` (`ps`, `dualsense`) or `keys` (`keycaps`, `keyboard`, `kb`).
+    Forced(larp_game::prompts::Style),
+}
+
+/// `LARP_PROMPTS`, its case and surrounding blanks ignored; an unknown word
+/// is said and read as `auto`.
+fn prompts_asked(value: Option<&std::ffi::OsStr>) -> PromptsAsked {
+    use larp_game::prompts::Style;
+    let Some(value) = value else {
+        return PromptsAsked::Auto;
+    };
+    let word = value.to_string_lossy().trim().to_ascii_lowercase();
+    match word.as_str() {
+        "xbox" => PromptsAsked::Xbox,
+        "playstation" | "ps" | "dualsense" => PromptsAsked::Forced(Style::PlayStation),
+        "keys" | "keycaps" | "keyboard" | "kb" => PromptsAsked::Forced(Style::KeyCaps),
+        "" | "auto" => PromptsAsked::Auto,
+        other => {
+            tracing::warn!(value = other, "LARP_PROMPTS: not auto, xbox, playstation or keys; read as auto");
+            PromptsAsked::Auto
+        }
+    }
+}
+
+/// What `LARP_PROMPTS=auto` shows before anything is used: PlayStation
+/// symbols with a PlayStation pad connected, the stock Xbox prompts (`None`)
+/// with another pad, else key caps (the keyboard is then the pad).
+fn start_prompt_style(playstation_pad: bool, pad: bool) -> Option<larp_game::prompts::Style> {
+    use larp_game::prompts::Style;
+    if playstation_pad {
+        Some(Style::PlayStation)
+    } else if pad {
+        None
+    } else {
+        Some(Style::KeyCaps)
+    }
+}
+
+/// What `LARP_PROMPTS=auto` shows for the last device used: key caps for the
+/// keyboard and mouse, PlayStation symbols for a PlayStation pad, and for
+/// another pad PlayStation symbols when a PlayStation pad is connected too
+/// (one pad seen twice, e.g. through a remapper's virtual pad), else the
+/// stock Xbox prompts (`None`). `at_start` until anything is used.
+fn follow_last_input(
+    last: Option<larp_hle::modules::gameinput::LastInput>,
+    at_start: Option<larp_game::prompts::Style>,
+) -> Option<larp_game::prompts::Style> {
+    use larp_game::prompts::Style;
+    use larp_hle::modules::gameinput::LastInput;
+    match last {
+        None => at_start,
+        Some(LastInput::KeyboardMouse) => Some(Style::KeyCaps),
+        Some(LastInput::PlayStationPad) => Some(Style::PlayStation),
+        Some(LastInput::Pad) => (at_start == Some(Style::PlayStation)).then_some(Style::PlayStation),
+    }
+}
+
+#[cfg(test)]
+mod prompt_style_tests {
+    use super::{PromptsAsked, follow_last_input, prompts_asked, start_prompt_style};
+    use larp_game::prompts::Style;
+    use larp_hle::modules::gameinput::LastInput;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn prompts_variable_maps_each_word_to_its_style() {
+        let asked = |v: &str| prompts_asked(Some(OsStr::new(v)));
+        assert_eq!(prompts_asked(None), PromptsAsked::Auto, "unset");
+        assert_eq!(asked("auto"), PromptsAsked::Auto);
+        assert_eq!(asked("xbox"), PromptsAsked::Xbox);
+        assert_eq!(asked(" XBOX "), PromptsAsked::Xbox);
+        for v in ["playstation", "ps", "dualsense", " PS "] {
+            assert_eq!(asked(v), PromptsAsked::Forced(Style::PlayStation), "{v:?}");
+        }
+        for v in ["keys", "keycaps", "keyboard", "kb", "Keys\r"] {
+            assert_eq!(asked(v), PromptsAsked::Forced(Style::KeyCaps), "{v:?}");
+        }
+    }
+
+    #[test]
+    fn prompts_variable_reads_empty_and_unknown_as_auto() {
+        for v in ["", "  ", "key", "playstation5", "1"] {
+            assert_eq!(prompts_asked(Some(OsStr::new(v))), PromptsAsked::Auto, "{v:?}");
+        }
+    }
+
+    #[test]
+    fn before_anything_is_used_a_connected_pad_picks_the_style() {
+        assert_eq!(start_prompt_style(true, true), Some(Style::PlayStation));
+        assert_eq!(start_prompt_style(false, true), None);
+        assert_eq!(start_prompt_style(false, false), Some(Style::KeyCaps));
+    }
+
+    #[test]
+    fn auto_prompts_follow_the_last_device_used() {
+        for at_start in [None, Some(Style::KeyCaps), Some(Style::PlayStation)] {
+            assert_eq!(follow_last_input(None, at_start), at_start, "nothing used yet");
+            assert_eq!(follow_last_input(Some(LastInput::KeyboardMouse), at_start), Some(Style::KeyCaps));
+            assert_eq!(follow_last_input(Some(LastInput::PlayStationPad), at_start), Some(Style::PlayStation));
+        }
+        // Started on key caps with no pad, then picked up an Xbox pad.
+        assert_eq!(follow_last_input(Some(LastInput::Pad), Some(Style::KeyCaps)), None);
+        assert_eq!(follow_last_input(Some(LastInput::Pad), None), None);
+        assert_eq!(follow_last_input(Some(LastInput::Pad), Some(Style::PlayStation)), Some(Style::PlayStation));
+    }
 }
 
 /// DLLs the host or our runtime provide are never taken from the title.

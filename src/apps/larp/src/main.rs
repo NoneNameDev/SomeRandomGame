@@ -11,6 +11,7 @@ mod hooks;
 mod inspect;
 mod mips;
 mod pieces;
+mod prepare;
 mod run;
 mod shader;
 mod subrender;
@@ -92,6 +93,27 @@ enum Command {
         #[arg(long)]
         jobs: Option<usize>,
     },
+    /// Translate the shaders and (with --pipelines) compile the pipelines the game recorded in
+    /// the cache (`LARP_CACHE_DIR`) that the caches lack for this environment (the `LARP_`
+    /// switches a translation reads) and this graphics card, as a start of the game would at
+    /// its menu. Not while the game runs.
+    PrepareShaders {
+        /// Also compile the recorded pipelines whose compiled blob the cache lacks.
+        #[arg(long)]
+        pipelines: bool,
+        /// Write nothing: count what the caches hold and lack (exit code 2 if they lack
+        /// anything).
+        #[arg(long)]
+        check: bool,
+        /// With --pipelines: also create each pipeline that has a blob from it, as the game
+        /// does at the pipeline's first draw, and compile anew those whose blob the driver
+        /// refuses (after a driver update), replacing the blob.
+        #[arg(long, requires = "pipelines", conflicts_with = "check")]
+        verify: bool,
+        /// Worker threads (default: every logical core).
+        #[arg(long)]
+        jobs: Option<usize>,
+    },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
         exe: PathBuf,
@@ -154,7 +176,28 @@ enum Console {
     SeriesS,
 }
 
+/// The program imports `version.dll` (one call at the start): Windows then
+/// loads that library with the program, from the program's own folder first.
+/// Add-ons that come as a stand-in for a system library (frame generation
+/// add-ons, overlays) are most often named `version.dll`; the others the
+/// program imports, so a stand-in of that name loads too: `winmm.dll`,
+/// `xinput1_4.dll`, `dxgi.dll`, `d3d12.dll`.
+#[cfg(windows)]
+fn import_version_dll() {
+    #[link(name = "version")]
+    unsafe extern "system" {
+        fn GetFileVersionInfoSizeW(file: *const u16, handle: *mut u32) -> u32;
+    }
+    use std::os::windows::ffi::OsStrExt;
+    let Ok(exe) = std::env::current_exe() else { return };
+    let wide: Vec<u16> = exe.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: a NUL-terminated path and no handle out.
+    let _ = unsafe { GetFileVersionInfoSizeW(wide.as_ptr(), std::ptr::null_mut()) };
+}
+
 fn main() -> Result<()> {
+    #[cfg(windows)]
+    import_version_dll();
     larp_core::logging::init();
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();
@@ -190,6 +233,7 @@ fn main() -> Result<()> {
             }
             translate::run(paths, validate, pipelines, list, jobs)
         }
+        Command::PrepareShaders { pipelines, check, verify, jobs } => prepare::run(pipelines, check, verify, jobs),
         Command::Run {
             exe,
             unimplemented,

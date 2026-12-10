@@ -38,6 +38,14 @@ pub(crate) fn opt_list_reuse() -> bool {
     env_bool(&ON, "LARP_OPT_LIST_REUSE", "command-list reset/recycle fast path")
 }
 
+/// Whether the title's fence wait is detoured to wait on the fence's
+/// address instead of spinning, on a build we have it for (`apps/larp`
+/// `hooks.rs` `fence_wait`).
+pub fn opt_fence_wait() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_OPT_FENCE_WAIT", "title fence wait on its address, not a spin")
+}
+
 #[inline]
 pub(crate) fn opt_release_held() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();

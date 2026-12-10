@@ -65,6 +65,24 @@ struct WriterState {
     data_end: u64,
 }
 
+/// Whether the stores of this process only read ([`set_read_only`]).
+static READ_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// From now on the stores and caches of this process write nothing: a store
+/// is opened as it lies (no file made, no torn tail cut off, no index
+/// rebuilt), [`PackStore::put`] stores nothing, and a [`crate::Cache`] hands
+/// out what it converts without keeping it. For a look at a cache that must
+/// leave it as it is (`larp prepare-shaders --check`); set before the first
+/// store is opened.
+pub fn set_read_only(on: bool) {
+    READ_ONLY.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether [`set_read_only`] is on.
+pub fn read_only() -> bool {
+    READ_ONLY.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Concurrent append-only packfile cache store.
 pub struct PackStore {
     data_path: PathBuf,
@@ -86,6 +104,9 @@ impl PackStore {
     /// `<data_path>.idx`).
     pub fn open(data_path: impl Into<PathBuf>) -> io::Result<Self> {
         let data_path = data_path.into();
+        if read_only() {
+            return Self::open_as_it_lies(data_path);
+        }
         if let Some(parent) = data_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -147,6 +168,40 @@ impl PackStore {
         })
     }
 
+    /// [`PackStore::open`] with [`set_read_only`] on: the store at `data_path`
+    /// as it lies, through handles that only read. A file that is not there
+    /// is an error (none is made); a tail the sidecar index does not cover is
+    /// scanned and left as it is, and the index file is not touched.
+    fn open_as_it_lies(data_path: PathBuf) -> io::Result<Self> {
+        let mut data_file = OpenOptions::new().read(true).open(&data_path)?;
+        let actual_data_len = data_file.metadata()?.len();
+        let mut map = HashMap::new();
+        let (scan_from, _) = load_sidecar_index(&index_path_for(&data_path), actual_data_len, &mut map);
+        let mut recovered = 0usize;
+        let valid_end = if scan_from < actual_data_len {
+            let (end, n) = scan_data_records(&mut data_file, scan_from, actual_data_len, &mut map)?;
+            recovered = n;
+            end
+        } else {
+            scan_from.min(actual_data_len)
+        };
+        let reader = OpenOptions::new().read(true).open(&data_path)?;
+        tracing::debug!(
+            path = %data_path.display(),
+            entries = map.len(),
+            data_mb = format_args!("{:.1}", valid_end as f64 / 1e6),
+            recovered,
+            "pack store opened to read only"
+        );
+        Ok(PackStore {
+            data_path,
+            reader,
+            index: RwLock::new(map),
+            // Never written: `put` stores nothing while the stores only read.
+            writer: Mutex::new(WriterState { data_file, idx_file: None, data_end: valid_end }),
+        })
+    }
+
     /// Path of the `.lpc` data file.
     pub fn path(&self) -> &Path {
         &self.data_path
@@ -203,7 +258,7 @@ impl PackStore {
     /// Appends `payload` under `key`. If `replace` is false and `key` already
     /// exists, returns `Ok(false)` without writing. Returns `Ok(true)` when written.
     pub fn put(&self, key: [u8; 32], payload: &[u8], replace: bool) -> io::Result<bool> {
-        if !replace && self.contains(&key) {
+        if read_only() || (!replace && self.contains(&key)) {
             return Ok(false);
         }
         let Ok(raw_len) = u32::try_from(payload.len()) else {

@@ -43,11 +43,42 @@ cbuffer Params : register(b0) {
     uint  _pad;
 };
 
+// The motion at `at` of the current frame, in UV of the picture: from a pixel to where
+// what it shows was in the previous frame.
+float2 mv_at(float2 at) {
+    float2 dim = float2(mv_subrect_x / mv_texel_x, mv_subrect_y / mv_texel_y);
+    int2 hi = int2(max(floor(dim) - 1.0, float2(0.0, 0.0)));
+    int2 c = clamp(int2(at * dim), int2(0, 0), hi);
+    return motion.Load(int3(c, 0)) * float2(mv_uv_scale_x, mv_uv_scale_y);
+}
+
+// How near the current frame's surface at `at` is: larger is nearer, and about in
+// proportion to one over its distance.
+float near_at(float2 at) {
+    float2 dim = float2(depth_subrect_x / depth_texel_x, depth_subrect_y / depth_texel_y);
+    int2 hi = int2(max(floor(dim) - 1.0, float2(0.0, 0.0)));
+    int2 c = clamp(int2(at * dim), int2(0, 0), hi);
+    float d = depth.Load(int3(c, 0));
+    return depth_inverted != 0 ? d : 1.0 - d;
+}
+
+// Where the search looks for a nearer surface that passes over a pixel, in pixels of the
+// picture: three rings of eight, each turned against the one before.
+static const float2 RING[24] = {
+    float2( 10.0,   0.0), float2(  7.1,   7.1), float2(  0.0,  10.0), float2( -7.1,   7.1),
+    float2(-10.0,   0.0), float2( -7.1,  -7.1), float2(  0.0, -10.0), float2(  7.1,  -7.1),
+    float2( 25.9,  10.7), float2( 10.7,  25.9), float2(-10.7,  25.9), float2(-25.9,  10.7),
+    float2(-25.9, -10.7), float2(-10.7, -25.9), float2( 10.7, -25.9), float2( 25.9, -10.7),
+    float2( 56.0,   0.0), float2( 39.6,  39.6), float2(  0.0,  56.0), float2(-39.6,  39.6),
+    float2(-56.0,   0.0), float2(-39.6, -39.6), float2(  0.0, -56.0), float2( 39.6, -39.6)
+};
+
 [numthreads(16, 16, 1)]
 void main(uint3 tid : SV_DispatchThreadID) {
     if (tid.x >= width || tid.y >= height) return;
 
-    float2 inv_size = float2(1.0 / float(width), 1.0 / float(height));
+    float2 size = float2(float(width), float(height));
+    float2 inv_size = 1.0 / size;
     float2 uv = (float2(tid.xy) + 0.5) * inv_size;
 
     if (reset != 0) {
@@ -55,66 +86,106 @@ void main(uint3 tid : SV_DispatchThreadID) {
         return;
     }
 
-    // Exact per-pixel motion vector lookup (no foreground dilation onto background,
-    // which previously smeared vehicle MV onto surrounding road pixels as a halo).
-    int2 mv_max_i = int2(max(floor(float2(mv_subrect_x / mv_texel_x, mv_subrect_y / mv_texel_y)) - 1.0, float2(0.0, 0.0)));
-    int2 mv_c = clamp(int2(uv * float2(mv_subrect_x / mv_texel_x, mv_subrect_y / mv_texel_y)), int2(0, 0), mv_max_i);
-    float2 raw_mv = motion.Load(int3(mv_c, 0));
-    float2 mv_uv = raw_mv * float2(mv_uv_scale_x, mv_uv_scale_y);
+    // The picture at time t between the previous frame (0) and the current one (1). What a
+    // pixel shows then is a surface with some motion m: the current frame has it at
+    // uv - m (1 - t), the previous one at uv + m t. The vectors are the current frame's, so m
+    // is known only where the current frame shows that surface.
+    float2 m0 = mv_at(uv);
 
-    // Clamp extreme outlier motion vectors (> 20% of screen) to avoid smear.
-    float mv_mag = length(mv_uv);
-    if (mv_mag > 0.20 || !all(isfinite(mv_uv))) {
+    // Extreme outlier vectors (> 20% of the screen): the nearer frame as it is.
+    if (!all(isfinite(m0)) || length(m0) > 0.20) {
         out_pic[tid.xy] = (t < 0.5)
             ? prev_pic.SampleLevel(lin_clamp, uv, 0)
             : curr_pic.SampleLevel(lin_clamp, uv, 0);
         return;
     }
 
-    float mv_px = length(mv_uv * float2(float(width), float(height)));
+    float back = 1.0 - t;
+    float2 m = m0;
+    // Whether the current frame shows the surface seen here at t (else it is behind
+    // another there, and only the previous frame has it).
+    bool from_curr = true;
 
-    // Static pixels: clean temporal blend with zero jitter.
-    if (mv_px < 0.25) {
-        float4 cp = prev_pic.SampleLevel(lin_clamp, uv, 0);
-        float4 cc = curr_pic.SampleLevel(lin_clamp, uv, 0);
-        out_pic[tid.xy] = lerp(cp, cc, t);
-        return;
+    // The first guess: the surface at this pixel now. It is the one seen here at t only if
+    // the place it would have come from holds it too (the same motion there).
+    float2 p0 = uv - m0 * back;
+    float2 m1 = mv_at(p0);
+    if (!all(isfinite(m1))) m1 = m0;
+    bool own = length((m1 - m0) * size) <= 0.75 + 0.15 * length(m0 * size);
+    if (!own) {
+        // Two surfaces meet here: this pixel's (m0) and the one at p0 (m1).
+        if (near_at(p0) > near_at(uv)) {
+            // The other is in front and covers, in the current frame, the part of this
+            // surface that is seen here at t: the previous frame still shows it.
+            m = m0;
+        } else {
+            // This surface is in front and has not come this far at t: what is behind it
+            // shows, where the previous frame has it.
+            m = m1;
+        }
+        from_curr = false;
     }
 
-    // Bidirectional motion-compensated reprojection at intermediate time t in (0, 1).
-    float2 uv_prev = uv + mv_uv * t;
-    float2 uv_curr = uv - mv_uv * (1.0 - t);
-
+    float2 uv_prev = uv + m * t;
+    float2 uv_curr = uv - m * back;
     bool in_prev = all(uv_prev >= 0.0) && all(uv_prev <= 1.0);
     bool in_curr = all(uv_curr >= 0.0) && all(uv_curr <= 1.0);
-
     float4 c_prev = prev_pic.SampleLevel(lin_clamp, saturate(uv_prev), 0);
     float4 c_curr = curr_pic.SampleLevel(lin_clamp, saturate(uv_curr), 0);
 
-    // Also check depth discontinuity around current pixel: at object silhouettes
-    // (vehicle vs road), prefer the temporally closer frame to eliminate halos.
-    int2 d_max_i = int2(max(floor(float2(depth_subrect_x / depth_texel_x, depth_subrect_y / depth_texel_y)) - 1.0, float2(0.0, 0.0)));
-    int2 d_c = clamp(int2(uv * float2(depth_subrect_x / depth_texel_x, depth_subrect_y / depth_texel_y)), int2(0, 0), d_max_i);
-    float d0 = depth.Load(int3(d_c, 0));
-    float d_spread = max(
-        max(abs(d0 - depth.Load(int3(clamp(d_c + int2(-1, 0), int2(0, 0), d_max_i), 0))),
-            abs(d0 - depth.Load(int3(clamp(d_c + int2( 1, 0), int2(0, 0), d_max_i), 0)))),
-        max(abs(d0 - depth.Load(int3(clamp(d_c + int2( 0,-1), int2(0, 0), d_max_i), 0))),
-            abs(d0 - depth.Load(int3(clamp(d_c + int2( 0, 1), int2(0, 0), d_max_i), 0))))
-    );
-
-    float w = t;
-    if (!in_prev && in_curr) {
-        w = 1.0;
-    } else if (in_prev && !in_curr) {
-        w = 0.0;
-    } else {
-        float diff = length(c_curr.rgb - c_prev.rgb);
-        float edge = smoothstep(0.002, 0.015, d_spread);
-        float disocc = max(smoothstep(0.07, 0.20, diff) * smoothstep(0.5, 2.0, mv_px), edge);
-        float sharp_w = (t < 0.5) ? 0.0 : 1.0;
-        w = lerp(t, sharp_w, disocc);
+    if (!from_curr) {
+        float4 only = in_prev ? c_prev : curr_pic.SampleLevel(lin_clamp, uv, 0);
+        only.a = 1.0;
+        out_pic[tid.xy] = only;
+        return;
     }
+
+    float diff = length(c_curr.rgb - c_prev.rgb);
+
+    // The two frames disagree about this surface: a nearer one may have passed over this
+    // pixel between them (the strip a moving object leaves, where blending the frames shows
+    // it twice). It is looked for around the pixel: a surface with another motion whose
+    // place in the current frame, were it here at t, holds that motion and is nearer.
+    if (in_prev && in_curr && diff > 0.04) {
+        float best = near_at(uv_curr) * 1.08 + 1e-5;
+        float2 found = m;
+        bool any_found = false;
+        [loop] for (uint i = 0; i < 24; i++) {
+            float2 mq = mv_at(uv + RING[i] * inv_size);
+            if (!all(isfinite(mq)) || length(mq) > 0.20) continue;
+            if (length((mq - m) * size) < 1.0) continue;
+            float2 p = uv - mq * back;
+            if (any(p < 0.0) || any(p > 1.0)) continue;
+            float2 mp = mv_at(p);
+            if (!all(isfinite(mp))) continue;
+            if (length((mp - mq) * size) > 0.75 + 0.15 * length(mq * size)) continue;
+            float k = near_at(p);
+            if (k > best) {
+                best = k;
+                found = mq;
+                any_found = true;
+            }
+        }
+        if (any_found) {
+            m = found;
+            uv_prev = uv + m * t;
+            uv_curr = uv - m * back;
+            in_prev = all(uv_prev >= 0.0) && all(uv_prev <= 1.0);
+            in_curr = all(uv_curr >= 0.0) && all(uv_curr <= 1.0);
+            c_prev = prev_pic.SampleLevel(lin_clamp, saturate(uv_prev), 0);
+            c_curr = curr_pic.SampleLevel(lin_clamp, saturate(uv_curr), 0);
+            diff = length(c_curr.rgb - c_prev.rgb);
+        }
+    }
+
+    // The current frame shows this surface, so its sample is the surface; the previous
+    // frame's is too unless something covered it there. Where they agree they are blended
+    // by time; where they do not, the current frame's stands. The band is narrow: an object
+    // that left this pixel and differs little from what is behind it (skin over a road at
+    // dusk) otherwise stays as a pale copy.
+    float w = lerp(t, 1.0, smoothstep(0.02, 0.06, diff));
+    if (!in_prev) w = 1.0;
+    else if (!in_curr) w = 0.0;
 
     float4 result = lerp(c_prev, c_curr, w);
     result.a = 1.0;
@@ -141,39 +212,41 @@ struct Pass {
 unsafe impl Send for Pass {}
 unsafe impl Sync for Pass {}
 
+/// [`SOURCE`] compiled, or the compiler's messages.
+fn compiled() -> Result<ID3DBlob, String> {
+    let mut code: Option<ID3DBlob> = None;
+    let mut errors: Option<ID3DBlob> = None;
+    // SAFETY: static HLSL source and entry point strings.
+    let compiled = unsafe {
+        D3DCompile(
+            SOURCE.as_ptr().cast(),
+            SOURCE.len(),
+            PCSTR::null(),
+            None,
+            None,
+            s!("main"),
+            s!("cs_5_1"),
+            0,
+            0,
+            &mut code,
+            Some(&mut errors),
+        )
+    };
+    if let Err(e) = compiled {
+        let msg = errors
+            .map(|b| unsafe {
+                String::from_utf8_lossy(std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize()))
+                    .into_owned()
+            })
+            .unwrap_or_default();
+        return Err(format!("mfg shader compile failed ({e}): {msg}"));
+    }
+    code.ok_or_else(|| "mfg shader compile returned no bytecode".to_owned())
+}
+
 impl Pass {
     fn new(device: &ID3D12Device) -> Result<Self, String> {
-        let mut code: Option<ID3DBlob> = None;
-        let mut errors: Option<ID3DBlob> = None;
-        // SAFETY: static HLSL source and entry point strings.
-        let compiled = unsafe {
-            D3DCompile(
-                SOURCE.as_ptr().cast(),
-                SOURCE.len(),
-                PCSTR::null(),
-                None,
-                None,
-                s!("main"),
-                s!("cs_5_1"),
-                0,
-                0,
-                &mut code,
-                Some(&mut errors),
-            )
-        };
-        if let Err(e) = compiled {
-            let msg = errors
-                .map(|b| unsafe {
-                    String::from_utf8_lossy(std::slice::from_raw_parts(
-                        b.GetBufferPointer().cast::<u8>(),
-                        b.GetBufferSize(),
-                    ))
-                    .into_owned()
-                })
-                .unwrap_or_default();
-            return Err(format!("mfg shader compile failed ({e}): {msg}"));
-        }
-        let code = code.ok_or_else(|| "mfg shader compile returned no bytecode".to_owned())?;
+        let code = compiled()?;
 
         let srv_range = D3D12_DESCRIPTOR_RANGE {
             RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
@@ -479,4 +552,14 @@ pub(crate) fn generate(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_interpolation_shader_compiles() {
+        let code = super::compiled().unwrap_or_else(|e| panic!("{e}"));
+        // SAFETY: a live blob.
+        assert!(unsafe { code.GetBufferSize() } > 0);
+    }
 }

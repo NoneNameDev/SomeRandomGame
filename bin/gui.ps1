@@ -48,6 +48,7 @@ $I18N = @{
         btn_folder       = 'Folder'
         btn_folder_tip   = 'Open larp folder'
         presets_lbl      = 'Presets:'
+        preset_green     = '● Green · RTX 3060 (stable 30 + FG 2x)'
         preset_3060      = '★ RTX 3060 · 100+ FPS (DLSS E + MFG 4x)'
         preset_1080      = '★ 1080p · 60 FPS Native (No FG)'
         preset_fg        = '⚡ 720p · 60 FPS (DLSS Balanced + FG 2x)'
@@ -208,6 +209,7 @@ $I18N = @{
         status_pauto     = 'Auto-configured for {0} (~{1} GB VRAM) — {2}, {3}, {4}.'
         status_p3060     = 'Applied "RTX 3060 · 100+ FPS" — 1080p, DLSS Performance E, Built-in MFG 4x, safe RT/LOD, TAA default.'
         status_p1080     = 'Applied "RTX 3060 · 30 FPS Native" — 936p, DLSS Balanced E, FG Off, Reflex Off.'
+        status_pgreen    = 'Applied "Green · RTX 3060" — 936p, DLSS Performance E, FSR FG 2x, ray tracing off, lighting and shadows medium, LOD 0.75 (click Save or PLAY).'
         status_pfg       = 'Applied "Max FPS · 720p" — 720p, DLSS Balanced E, 30 base × 2 FG (lightest GPU & FG cost).'
         status_pqual     = 'Applied "Quality (Series X)" preset.'
         status_preset    = 'All graphics settings reset to default (click Save or PLAY).'
@@ -228,6 +230,7 @@ $I18N = @{
         btn_folder       = 'Папка'
         btn_folder_tip   = 'Открыть папку larp'
         presets_lbl      = 'Пресеты:'
+        preset_green     = '● Зелёный · RTX 3060 (стабильные 30 + FG 2x)'
         preset_3060      = '★ RTX 3060 · 100+ FPS (DLSS E + MFG 4x)'
         preset_1080      = '★ 1080p · 60 FPS Натив (Без FG)'
         preset_fg        = '⚡ 720p · 60 FPS (DLSS Balanced + FG 2x)'
@@ -388,6 +391,7 @@ $I18N = @{
         status_pauto     = 'Авто-настройка для {0} (~{1} ГБ VRAM) — {2}, {3}, {4}.'
         status_p3060     = 'Применён «RTX 3060 · 100+ FPS» — 1080p, DLSS Performance E, встроенный MFG 4x, безопасные RT/LOD, TAA default.'
         status_p1080     = 'Применён «RTX 3060 · 30 FPS Натив» — 936p, DLSS Balanced E, FG Выкл, Reflex Выкл.'
+        status_pgreen    = 'Применён «Зелёный · RTX 3060» — 936p, DLSS Performance E, FSR FG 2x, трассировка выключена, освещение и тени medium, LOD 0.75 (нажмите Сохранить или ИГРАТЬ).'
         status_pfg       = 'Применён «Макс. FPS · 720p» — 720p, DLSS Balanced E, 30 база × 2 FG (минимальная нагрузка GPU).'
         status_pqual     = 'Применён пресет «Качество (Series X)».'
         status_preset    = 'Все настройки графики сброшены на default (нажмите Сохранить или ИГРАТЬ).'
@@ -642,7 +646,7 @@ function Format-ValLabel([string]$v) {
         <Style x:Key="PresetButton" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
             <Setter Property="Padding" Value="10,5"/>
             <Setter Property="FontSize" Value="12"/>
-            <Setter Property="Margin" Value="0,0,6,0"/>
+            <Setter Property="Margin" Value="0,2,6,2"/>
         </Style>
 
         <Style TargetType="TextBox">
@@ -743,15 +747,16 @@ function Format-ValLabel([string]$v) {
 
         <!-- Presets Bar -->
         <Border Grid.Row="1" Background="{StaticResource BgCard}" BorderBrush="{StaticResource BorderSubtle}" BorderThickness="1" CornerRadius="8" Padding="10,8" Margin="0,0,0,12">
-            <DockPanel LastChildFill="False">
+            <WrapPanel>
                 <TextBlock x:Name="LblPresets" Text="Presets:" Foreground="{StaticResource FgDim}" VerticalAlignment="Center" Margin="2,0,10,0" FontWeight="SemiBold"/>
                 <Button x:Name="BtnPresetAuto" Content="Auto-Detect" Style="{StaticResource PresetButton}" BorderBrush="#3FB978"/>
+                <Button x:Name="BtnPresetGreen" Content="Green" Style="{StaticResource PresetButton}" BorderBrush="#22C55E" Foreground="#4ADE80"/>
                 <Button x:Name="BtnPreset3060" Content="RTX 3060" Style="{StaticResource PresetButton}" BorderBrush="#4F8BFF"/>
                 <Button x:Name="BtnPreset1080" Content="1080p" Style="{StaticResource PresetButton}"/>
                 <Button x:Name="BtnPresetFg" Content="60 FG" Style="{StaticResource PresetButton}"/>
                 <Button x:Name="BtnPresetQual" Content="Quality" Style="{StaticResource PresetButton}"/>
-                <Button x:Name="BtnPresetReset" Content="Reset" Style="{StaticResource PresetButton}" DockPanel.Dock="Right" Margin="0"/>
-            </DockPanel>
+                <Button x:Name="BtnPresetReset" Content="Reset" Style="{StaticResource PresetButton}"/>
+            </WrapPanel>
         </Border>
 
         <!-- Tabs -->
@@ -836,6 +841,7 @@ $win.Title                         = T 'win_title'
 (Find-El 'BtnOpenDir').ToolTip     = T 'btn_folder_tip'
 (Find-El 'LblPresets').Text        = T 'presets_lbl'
 (Find-El 'BtnPresetAuto').Content  = T 'preset_auto'
+(Find-El 'BtnPresetGreen').Content = T 'preset_green'
 (Find-El 'BtnPreset3060').Content  = T 'preset_3060'
 (Find-El 'BtnPreset1080').Content  = T 'preset_1080'
 (Find-El 'BtnPresetFg').Content    = T 'preset_fg'
@@ -2244,6 +2250,42 @@ function Detect-GpuInfo {
     }
 })
 
+# "Green": the settings measured on an RTX 3060 12 GB for a steady 30 frames of the title's own with
+# 2x generation over them: a 936p output from DLSS Performance, ray tracing off (the ray-traced
+# programs run against an empty scene), lighting, shadows, decals and deep surfaces at medium.
+# Every other graphics setting is the title's default.
+$script:greenSettings = [ordered]@{
+    upscaler = 'dlss'; upscaler_mode = 'performance'; upscaler_sharpening = '0.2'
+    frame_generation = '2x'; frame_generator = 'fsr'; reflex = 'off'; motion_blur = 'off'
+    directional_shadow_quality = 'medium'; global_illumination_quality = 'medium'; lighting_quality = 'medium'
+    shadow_soft_shadows = 'medium'; decal_quality = 'medium'; deepsurface_quality = 'medium'
+    volumetrics_quality = 'low'; volumetrics_lighting_quality = 'low'
+    grass_lod = '0.75'; lod_scale = '0.75'
+    rt_local_shadows = 'low'; rt_dynamic_shadows = 'off'; water_reflection_ssr = 'off'
+}
+
+(Find-El 'BtnPresetGreen').Add_Click({
+    Select-ComboByVal $cConsole 's'
+    Select-ComboByVal $cRes '1664x936'
+    Select-ComboByVal $cRate '60'
+    Select-ComboByVal $cStreamBudget '6000'
+    Select-ComboByVal $cCardBudget '10200'
+    Select-ComboByVal $cKeptMax '3584'
+    Select-ComboByVal $cKeepDrawn 'default'
+    Select-ComboByVal $cDlssPreset 'e'
+    $chkDspOff.IsChecked = $true
+    $chkVecLoads.IsChecked = $true
+    $chkCpuTweaks.IsChecked = $true
+    $chkFrameTweaks.IsChecked = $true
+    $chkInplace.IsChecked = $true
+    $chkCcd.IsChecked = $false
+    $chkRtOff.IsChecked = $true
+    $chkDiag.IsChecked = $false
+    foreach ($it in $settingsItems) { Set-SettingValueUi $it.Key 'default' }
+    foreach ($kv in $script:greenSettings.GetEnumerator()) { Set-SettingValueUi $kv.Key $kv.Value }
+    $lblStatus.Text = T 'status_pgreen'
+})
+
 (Find-El 'BtnPreset3060').Add_Click({
     Select-ComboByVal $cConsole 's'
     Select-ComboByVal $cRes '1920x1080'
@@ -2426,7 +2468,23 @@ if (Get-Process -Name 'larp', 'larp-diag' -ErrorAction SilentlyContinue) {
 Update-StatusText
 
 if ($env:LARP_GUI_SELFTEST) {
-    "WPF_SELFTEST_OK lang=$($script:lang) settings=$($settingsItems.Count) tabs=$($win.FindName('MainTabs').Items.Count) allRows=$($script:allRows.Count)"
+    # LARP_GUI_SELFTEST=<file>.png: the window as it is laid out, drawn into that file.
+    if ($env:LARP_GUI_SELFTEST -like '*.png') {
+        $script:libsOffered = $true
+        $win.ShowInTaskbar = $false; $win.WindowStartupLocation = 'Manual'; $win.Left = -4000; $win.Top = 0
+        $win.Show(); $win.UpdateLayout()
+        $root = $win.Content
+        $rtb = New-Object System.Windows.Media.Imaging.RenderTargetBitmap([int]$root.ActualWidth, [int]$root.ActualHeight, 96, 96, [System.Windows.Media.PixelFormats]::Pbgra32)
+        $rtb.Render($root)
+        $enc = New-Object System.Windows.Media.Imaging.PngBitmapEncoder
+        $enc.Frames.Add([System.Windows.Media.Imaging.BitmapFrame]::Create($rtb))
+        $out = [IO.File]::Create($env:LARP_GUI_SELFTEST)
+        try { $enc.Save($out) } finally { $out.Dispose() }
+        $win.Close()
+    }
+    # Every key and value of the Green preset is one the settings list has.
+    $badGreen = @($script:greenSettings.GetEnumerator() | Where-Object { -not $settingsByKey.ContainsKey($_.Key) } | ForEach-Object { $_.Key })
+    "WPF_SELFTEST_OK lang=$($script:lang) settings=$($settingsItems.Count) tabs=$($win.FindName('MainTabs').Items.Count) allRows=$($script:allRows.Count) greenUnknown=$($badGreen.Count)"
     exit 0
 }
 [void]$win.ShowDialog()

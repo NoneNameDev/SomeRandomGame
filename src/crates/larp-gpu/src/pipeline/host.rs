@@ -538,6 +538,25 @@ pub(crate) struct HostPipeline {
     /// (`crate::draw::State::quad_class`).
     pub(crate) samples: u32,
     pub(crate) sample_mask: u32,
+    /// Where a compute pipeline's program takes the number of its first
+    /// thread group (`larp_shader::emit::USER_GROUP_BASE`): the root
+    /// parameter of its user data and the dword in it. Worked out once,
+    /// when the pipeline is made, for the dispatches that read it
+    /// (`crate::draw`, `LARP_INDIRECT_CACHED`); `None` for graphics.
+    pub(crate) group_base: Option<(u32, u32)>,
+    /// [`HostPipeline::group_base`] where an indirect dispatch of the
+    /// program is executed in parts (`crate::indirect::bounded` knows no
+    /// bound of its record); `None` where it is executed as the title made
+    /// it.
+    pub(crate) indirect_split: Option<(u32, u32)>,
+    /// For a compute pipeline whose program runs several console thread
+    /// groups in one host group (`larp_shader::emit::group_fuse`,
+    /// `LARP_GROUP_FUSE`): the root parameter of its user data, the dword
+    /// in it that takes the dispatch's console groups in x
+    /// (`larp_shader::emit::USER_GROUP_COUNT`), and how many console groups
+    /// a host group runs (`crate::draw::group_fuse`). `None` for every
+    /// other pipeline.
+    pub(crate) group_fuse: Option<(u32, u32, u32)>,
     /// A quad mask variant (`super::quad_pipeline`) of a title pipeline with
     /// no pixel stage, which it was given (`super::quad_mask_stage`).
     pub(crate) quad_stage: bool,
@@ -548,6 +567,8 @@ pub(crate) struct HostPipeline {
 
 /// Logs a pipeline that gets no host pipeline, once per reason.
 fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline> {
+    // (The offline preparation counts them by reason.)
+    super::prepare::refused(reason);
     static SEEN: std::sync::Mutex<Vec<&str>> = std::sync::Mutex::new(Vec::new());
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     if !seen.contains(&reason) {
@@ -791,6 +812,8 @@ impl HostPipeline {
             );
             let pso = match made {
                 Ok(pso) => pso,
+                // Offline its blob is on disk, or only looked for: not made now (`super::prepare`).
+                Err(_) if super::blobs::passed_over() => return None,
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
                     host.log_messages();
@@ -799,6 +822,25 @@ impl HostPipeline {
             };
             tracing::trace!(?shaders, "host pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
+            // What every dispatch of it would look up again
+            // (`crate::draw::group_base`, `crate::draw::indirect_split`).
+            let group_base = bound.first().and_then(|stage| {
+                let (param, _) = stage.user_data?;
+                let base = larp_shader::RootType::Other(larp_shader::emit::USER_GROUP_BASE);
+                let word = stage.translated().host.user_data.iter().find(|u| u.root == base)?;
+                Some((param, word.index))
+            });
+            let indirect_split = group_base.filter(|_| {
+                bound.first().and_then(|stage| crate::indirect::bounded(stage.shader.hash.as_str())).is_none()
+            });
+            let group_fuse = bound.first().and_then(|stage| {
+                let (param, _) = stage.user_data?;
+                let (dword, factor) = stage.translated().host.group_fuse()?;
+                Some((param, dword, factor))
+            });
+            if let Some((_, _, factor)) = group_fuse {
+                tracing::debug!(?shaders, factor, "host pipeline: a host thread group runs several of the console's");
+            }
             return Some(HostPipeline {
                 compute: true,
                 mesh: false,
@@ -812,6 +854,9 @@ impl HostPipeline {
                 state: String::new(),
                 samples: 1,
                 sample_mask: u32::MAX,
+                group_base,
+                indirect_split,
+                group_fuse,
                 quad_stage: false,
                 card_name: std::sync::OnceLock::new(),
             });
@@ -874,6 +919,9 @@ impl HostPipeline {
                 state: String::new(),
                 samples: g.samples.Count.max(1),
                 sample_mask: g.sample_mask,
+                group_base: None,
+                indirect_split: None,
+                group_fuse: None,
                 quad_stage: quad_stage.is_some(),
                 card_name: std::sync::OnceLock::new(),
             });
@@ -1002,6 +1050,9 @@ impl HostPipeline {
             rects: rect_gs.is_some(),
             samples: g.samples.Count.max(1),
             sample_mask: g.sample_mask,
+            group_base: None,
+            indirect_split: None,
+            group_fuse: None,
             quad_stage: quad_stage.is_some(),
             card_name: std::sync::OnceLock::new(),
             state: {

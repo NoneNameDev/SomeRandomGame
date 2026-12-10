@@ -103,7 +103,7 @@ pub use by_hash::{code_key, rules_for};
 pub mod sites;
 mod container;
 mod counted;
-#[cfg(feature = "host")]
+#[cfg(any(feature = "host", all(test, windows)))]
 pub mod host;
 mod lower;
 mod made;
@@ -123,13 +123,14 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
-pub use lower::{host_uses_wave32, set_host_max_wave};
+pub use lower::{host_nvidia, host_uses_wave32, set_host_max_wave, set_host_nvidia};
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK,
+    SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO,
     USER_VIEW_ADDRESS, USER_VIEW_BIAS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
 };
+pub use shader::{FUSED_THREADS, GROUP_COUNT_UNFUSED, USER_GROUP_COUNT};
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
 
 /// The loop limit without an override: 2^20.
@@ -165,6 +166,18 @@ pub fn loop_exit() -> bool {
     *ON.get_or_init(|| std::env::var_os("LARP_LOOP_EXIT").is_none_or(|v| v != "0"))
 }
 
+/// `LARP_AUTO_ALIKE` (default ON; `=0` disables): the wave-alike analysis ([`alike`],
+/// otherwise only for the programs `by_hash::ALIKE` names) for every console wave64 compute
+/// program of one wave per group on a host of 32-lane waves with at least four
+/// `v_readfirstlane_b32` (`lower::use_alike`). A first-lane read of a value the analysis proves
+/// alike in every lane of the console wave is then the lane's own (no exchange between the
+/// host waves, no group barriers for it), and the blocks the whole wave reaches together are
+/// those it finds. Part of the translation ([`crate::SWITCHES`]). Ported from VIKit.
+pub(super) fn auto_alike() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_AUTO_ALIKE").is_none_or(|v| v != "0"))
+}
+
 /// `LARP_JOIN_EDGES` (default ON; `=0` disables): empty edge blocks are left out of the module
 /// ([`bitcode::Module::skip_empty_edges`]), so that a loop whose exits all lead to one join
 /// has one exit block, as DXC's code has, not one empty block per exit. Exact: no instruction
@@ -173,6 +186,200 @@ pub fn loop_exit() -> bool {
 pub fn join_edges() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("LARP_JOIN_EDGES").is_none_or(|v| v != "0"))
+}
+
+/// `LARP_GROUP_FUSE` (default OFF; `=1` enables): a compute program of 32 or 64 threads a
+/// group that uses no group memory and no group barrier is translated so that one host thread
+/// group of [`FUSED_THREADS`] threads runs 4 or 2 of the console's ([`fuse_check`],
+/// `lower::Lower::fuse_groups`). A card that keeps a fixed number of thread groups running
+/// keeps more of its lanes busy with larger groups. The translation says so with a
+/// [`USER_GROUP_COUNT`] user-data entry ([`HostShader::group_fuse`]), by which the host
+/// dispatches fewer groups in x. Part of the translation ([`crate::SWITCHES`]): without it
+/// every program is translated as before.
+pub fn group_fuse() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_GROUP_FUSE").is_some_and(|v| v == "1"))
+}
+
+/// Why a compute program of 32 or 64 threads a group keeps a host group for each of the
+/// console's with [`group_fuse`] on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FuseRefusal {
+    /// It has thread-group shared memory: the console's own, or what running a console wave
+    /// as two host waves adds.
+    GroupMemory,
+    /// It has a group barrier.
+    Barrier,
+    /// Its user data has no room for the dword of the host's.
+    NoRoom,
+    /// It is translated with two console lanes to a host thread (`lane_pairs`).
+    LanePairs,
+    /// Its user-data table is spilled, the host's waves need not lie within one console
+    /// group, its first block is a loop's, or it does not lower so.
+    Other,
+}
+
+/// What [`group_fuse`] made of a compute program whose console thread group has `threads`
+/// threads (32 or 64): its host group runs [`FUSED_THREADS`] / `threads` console groups, or
+/// one (`refused`: why).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GroupFuse {
+    pub threads: u32,
+    pub refused: Option<FuseRefusal>,
+}
+
+/// The console thread groups a host group of [`FUSED_THREADS`] threads runs of a compute
+/// program with the thread group `threads`: 4 for 32 threads, 2 for 64; `None` for a group
+/// of any other size, which is never fused.
+pub fn fuse_factor(threads: [u32; 3]) -> Option<u32> {
+    let n = threads.iter().try_fold(1u32, |n, &t| n.checked_mul(t))?;
+    matches!(n, 32 | 64).then(|| FUSED_THREADS / n)
+}
+
+/// The most user-data dwords of a console layout that leave room for one dword of the host's
+/// that a dispatch sets ([`USER_GROUP_BASE`]; the host's root signature holds 64 dwords, views
+/// included).
+pub(crate) const USER_WORDS_MOST: u32 = 20;
+
+/// What the lowering knows of a compute program before it lowers it, for [`fuse_check`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FuseFacts {
+    /// The console thread group.
+    pub threads: [u32; 3],
+    /// Lowered for `lane_pairs`.
+    pub lane_pairs: bool,
+    /// Its user-data table is spilled (`crate::spill::is_spilled`).
+    pub spilled: bool,
+    /// Dwords of group memory: the console's, and what the lowering adds to run console
+    /// waves in host waves of half their size.
+    pub lds_dwords: u32,
+    /// The console code has a group barrier (`s_barrier`).
+    pub barrier: bool,
+    /// The user-data dwords of the console layout.
+    pub user_words: u32,
+    /// The wave size the translation requires of the host, if any.
+    pub wave_size: Option<u32>,
+    /// The host's waves have at most 32 lanes.
+    pub host_wave32: bool,
+}
+
+/// Whether a host group runs several console groups of a compute program ([`group_fuse`]):
+/// `None` for a program whose group is not of a size for it ([`fuse_factor`]), else how many,
+/// or why not. What only the lowering shows (group memory or a barrier it adds) is checked
+/// again when it is done (`lower::Lower::run`).
+///
+/// A host wave must lie within one console group, as the lowering takes it to
+/// (`lower::Lower::fuse_groups`): host waves hold wave-aligned runs of the threads of a group
+/// declared in one row, so the group's threads must be a multiple of the wave's lanes: of the
+/// size required, or of 32 on a host whose waves have at most 32 lanes, else of 64.
+pub(crate) fn fuse_check(f: &FuseFacts) -> Option<Result<u32, FuseRefusal>> {
+    let factor = fuse_factor(f.threads)?;
+    let n = FUSED_THREADS / factor;
+    let wave = f.wave_size.unwrap_or(if f.host_wave32 { 32 } else { 64 });
+    Some(if f.lane_pairs {
+        Err(FuseRefusal::LanePairs)
+    } else if f.spilled {
+        Err(FuseRefusal::Other)
+    } else if f.lds_dwords != 0 {
+        Err(FuseRefusal::GroupMemory)
+    } else if f.barrier {
+        Err(FuseRefusal::Barrier)
+    } else if f.user_words >= USER_WORDS_MOST {
+        // (one dword less than leaves room for the first group's number, which the
+        // program may take as well)
+        Err(FuseRefusal::NoRoom)
+    } else if wave == 0 || n % wave != 0 {
+        Err(FuseRefusal::Other)
+    } else {
+        Ok(factor)
+    })
+}
+
+thread_local! {
+    /// What [`group_fuse`] made of each form [`emit_program`] lowered since [`emit`] began, by
+    /// the digest of its DXIL container.
+    static FUSE_NOTES: std::cell::RefCell<Vec<([u8; 16], GroupFuse)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// See [`group_fuse_lowered`].
+    static FUSE_LAST: std::cell::Cell<Option<GroupFuse>> = const { std::cell::Cell::new(None) };
+}
+
+/// What [`group_fuse`] made of the program of the last emission on this thread ([`emit`]), if
+/// it is a compute program of 32 or 64 threads a group and the switch is on; taken once.
+pub fn group_fuse_lowered() -> Option<GroupFuse> {
+    FUSE_LAST.take()
+}
+
+/// The digest of a DXIL container made here (its bytes 4..20).
+fn dxil_digest(dxil: &[u8]) -> Option<[u8; 16]> {
+    dxil.get(4..20)?.try_into().ok()
+}
+
+#[cfg(test)]
+mod fuse_tests {
+    use super::*;
+
+    fn facts(threads: [u32; 3]) -> FuseFacts {
+        FuseFacts {
+            threads,
+            lane_pairs: false,
+            spilled: false,
+            lds_dwords: 0,
+            barrier: false,
+            user_words: 8,
+            wave_size: None,
+            host_wave32: true,
+        }
+    }
+
+    #[test]
+    fn a_host_group_of_128_threads_runs_groups_of_32_and_64() {
+        assert_eq!(fuse_factor([8, 4, 1]), Some(4));
+        assert_eq!(fuse_factor([32, 1, 1]), Some(4));
+        assert_eq!(fuse_factor([4, 4, 2]), Some(4));
+        assert_eq!(fuse_factor([64, 1, 1]), Some(2));
+        assert_eq!(fuse_factor([8, 8, 1]), Some(2));
+        assert_eq!(fuse_factor([4, 4, 4]), Some(2));
+        for other in [[1, 1, 1], [16, 1, 1], [8, 2, 1], [48, 1, 1], [128, 1, 1], [16, 16, 1], [32, 32, 1], [0, 8, 4]] {
+            assert_eq!(fuse_factor(other), None, "{other:?}");
+        }
+        // (a product past 32 bits is no group)
+        assert_eq!(fuse_factor([u32::MAX, u32::MAX, 2]), None);
+    }
+
+    #[test]
+    fn a_program_is_fused_only_without_group_memory_barriers_and_with_room() {
+        assert_eq!(fuse_check(&facts([8, 4, 1])), Some(Ok(4)));
+        assert_eq!(fuse_check(&facts([64, 1, 1])), Some(Ok(2)));
+        assert_eq!(fuse_check(&facts([16, 16, 1])), None);
+        assert_eq!(fuse_check(&FuseFacts { lds_dwords: 1, ..facts([16, 16, 1]) }), None);
+        let no = |f: FuseFacts| fuse_check(&f).and_then(Result::err);
+        assert_eq!(no(FuseFacts { lane_pairs: true, ..facts([64, 1, 1]) }), Some(FuseRefusal::LanePairs));
+        assert_eq!(no(FuseFacts { spilled: true, ..facts([64, 1, 1]) }), Some(FuseRefusal::Other));
+        assert_eq!(no(FuseFacts { lds_dwords: 1, ..facts([8, 4, 1]) }), Some(FuseRefusal::GroupMemory));
+        assert_eq!(no(FuseFacts { barrier: true, ..facts([8, 4, 1]) }), Some(FuseRefusal::Barrier));
+        // (group memory before a barrier: the barrier is there for it)
+        assert_eq!(no(FuseFacts { lds_dwords: 4, barrier: true, ..facts([8, 4, 1]) }), Some(FuseRefusal::GroupMemory));
+        // room: the console's dwords, the first group's number and the count are 21 at most
+        assert_eq!(fuse_check(&FuseFacts { user_words: USER_WORDS_MOST - 1, ..facts([8, 4, 1]) }), Some(Ok(4)));
+        assert_eq!(no(FuseFacts { user_words: USER_WORDS_MOST, ..facts([8, 4, 1]) }), Some(FuseRefusal::NoRoom));
+        assert_eq!(no(FuseFacts { user_words: 64, ..facts([8, 4, 1]) }), Some(FuseRefusal::NoRoom));
+    }
+
+    #[test]
+    fn a_host_wave_lies_within_one_console_group() {
+        let on = |threads, wave_size, host_wave32| fuse_check(&FuseFacts { wave_size, host_wave32, ..facts(threads) });
+        // waves of 32 lanes: groups of 32 and of 64 threads are whole waves
+        assert_eq!(on([8, 4, 1], None, true), Some(Ok(4)));
+        assert_eq!(on([8, 4, 1], Some(32), true), Some(Ok(4)));
+        assert_eq!(on([8, 8, 1], Some(32), true), Some(Ok(2)));
+        // waves of 64: a group of 32 threads is half a wave, and a wave would hold two groups
+        assert_eq!(on([8, 4, 1], Some(64), true), Some(Err(FuseRefusal::Other)));
+        assert_eq!(on([8, 4, 1], None, false), Some(Err(FuseRefusal::Other)));
+        assert_eq!(on([8, 8, 1], Some(64), false), Some(Ok(2)));
+        assert_eq!(on([8, 8, 1], None, false), Some(Ok(2)));
+        // (a host of wider waves whose program requires waves of 32)
+        assert_eq!(on([8, 4, 1], Some(32), false), Some(Ok(4)));
+    }
 }
 
 /// Whether a lane stopped by the iteration limit ([`loop_limit`]) says so:
@@ -226,6 +433,53 @@ fn parse_shader_opt(value: Option<&str>) -> u32 {
             None => v.parse().ok(),
         });
     parsed.map_or(bitcode::opt::DEFAULT, |n| n & bitcode::opt::ALL)
+}
+
+/// `LARP_SHADER_OPT_EXT` (default ON; `=0` disables): the extended clean-up
+/// (`bitcode::opt_ext`) runs over a translated program instead of
+/// `bitcode::opt`, with fast math off: `Some` of its pass bits (its own
+/// numbering), or `None` for the default clean-up ([`shader_opt`]).
+/// `LARP_SHADER_OPT_EXT_PASSES` (decimal or `0x` hex) picks a subset of
+/// its passes for A/B tests; unset or unreadable: every one
+/// (`bitcode::opt_ext::MODULE`). [`shader_opt`]'s first-lane bit still
+/// applies to the lowering. Part of the translation ([`crate::SWITCHES`]).
+pub fn shader_opt_ext() -> Option<u32> {
+    static PASSES: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *PASSES.get_or_init(|| {
+        parse_shader_opt_ext(
+            std::env::var("LARP_SHADER_OPT_EXT").ok().as_deref(),
+            std::env::var("LARP_SHADER_OPT_EXT_PASSES").ok().as_deref(),
+        )
+    })
+}
+
+/// `LARP_SHADER_OPT_EXT` and `LARP_SHADER_OPT_EXT_PASSES`' values.
+fn parse_shader_opt_ext(on: Option<&str>, passes: Option<&str>) -> Option<u32> {
+    if on.map(str::trim) == Some("0") {
+        return None;
+    }
+    let parsed = passes
+        .map(str::trim)
+        .and_then(|v| match v.strip_prefix("0x") {
+            Some(hex) => u32::from_str_radix(hex, 16).ok(),
+            None => v.parse().ok(),
+        });
+    Some(parsed.map_or(bitcode::opt_ext::MODULE, |n| n & bitcode::opt_ext::MODULE))
+}
+
+#[cfg(test)]
+#[test]
+fn shader_opt_ext_is_on_unless_set_to_zero() {
+    use bitcode::opt_ext::{DEAD, FOLD, MODULE};
+    assert_eq!(parse_shader_opt_ext(None, None), Some(MODULE));
+    assert_eq!(parse_shader_opt_ext(None, Some("0x3")), Some(DEAD | FOLD));
+    assert_eq!(parse_shader_opt_ext(Some("0"), None), None);
+    assert_eq!(parse_shader_opt_ext(Some(" 0 "), Some("3")), None);
+    assert_eq!(parse_shader_opt_ext(Some("1"), None), Some(MODULE));
+    assert_eq!(parse_shader_opt_ext(Some("1"), Some("bad")), Some(MODULE));
+    assert_eq!(parse_shader_opt_ext(Some("1"), Some("0x3")), Some(DEAD | FOLD));
+    assert_eq!(parse_shader_opt_ext(Some("1"), Some("0")), Some(0));
+    assert_eq!(parse_shader_opt_ext(Some("1"), Some("32")), Some(0));
 }
 
 /// `LARP_SHADER_LOOP_LIMIT`'s value; the default when it is unset,
@@ -328,6 +582,25 @@ impl HostShader {
             .max()
             .unwrap_or(0);
         n.next_multiple_of(4)
+    }
+
+    /// For a compute program whose host thread group runs several console groups
+    /// ([`group_fuse`]): the user-data dword the host sets to the dispatch's console groups in
+    /// x ([`USER_GROUP_COUNT`], or [`GROUP_COUNT_UNFUSED`]) and how many console groups a host
+    /// group runs. `None` for every other program.
+    pub fn group_fuse(&self) -> Option<(u32, u32)> {
+        let count = RootType::Other(USER_GROUP_COUNT);
+        let word = self.user_data.iter().find(|u| u.root == count)?;
+        (word.slot > 1).then_some((word.index, u32::from(word.slot)))
+    }
+
+    /// The translation with a host group to each console group, for code of our own put in
+    /// its place (`larp-gpu`'s `shader_replace`): without the [`USER_GROUP_COUNT`] entry,
+    /// which is the last of its user data, so every other dword is where the translation
+    /// without [`group_fuse`] has it.
+    pub fn without_group_fuse(&mut self) {
+        let count = RootType::Other(USER_GROUP_COUNT);
+        self.user_data.retain(|u| u.root != count);
     }
 }
 
@@ -537,6 +810,30 @@ pub fn emit(
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
     let _zone = larp_tracy::zone!("shader: emit");
+    if !group_fuse() {
+        return emit_ruled(c, native, p, st, io, res);
+    }
+    // What the switch made of the form that stands ([`group_fuse_lowered`]).
+    FUSE_NOTES.with_borrow_mut(Vec::clear);
+    FUSE_LAST.set(None);
+    let shader = emit_ruled(c, native, p, st, io, res);
+    let notes = FUSE_NOTES.take();
+    if let Ok(shader) = &shader {
+        let digest = dxil_digest(&shader.dxil);
+        FUSE_LAST.set(notes.iter().rev().find(|n| Some(n.0) == digest).map(|n| n.1));
+    }
+    shader
+}
+
+/// [`emit`] with the program's rules by hash.
+fn emit_ruled(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<HostShader, ShaderError> {
     lower::with_vec_loads(by_hash::vec_loads(c), || {
         ir::with_gone(by_hash::stripped_gone(c), || {
             ir::with_loops_open(by_hash::loops_open(c), || match emit_forms(c, native, p, st, io, res) {
@@ -855,7 +1152,7 @@ fn widen(
             }
             return r;
         }
-        let more: Vec<usize> = lower::branches_around_of(p, &st, res, &needs)
+        let more: Vec<usize> = lower::branches_around_of(p, &st, res, native, &needs)
             .unwrap_or_default()
             .into_iter()
             .filter(|b| !wide.contains(b))
@@ -1000,6 +1297,9 @@ fn emit_program(
         mesh_stride,
     };
     let l = lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || lower::lower(&parts))?;
+    if let (Some(note), Some(digest)) = (l.fuse, dxil_digest(&l.dxil)) {
+        FUSE_NOTES.with_borrow_mut(|n| n.push((digest, note)));
+    }
     let wave_size = l.wave_size;
     let shader = HostShader {
         stage: native.stage,

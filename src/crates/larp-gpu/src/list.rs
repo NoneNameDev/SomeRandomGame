@@ -143,8 +143,18 @@ const _: () = assert!(offset_of!(List, put) == 0x18);
 const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
 
 /// Runs `f` with the host list and draw state of a title list, if there
-/// is a host GPU.
+/// is a host GPU. What `f` records may be work (a draw, a dispatch, an
+/// upscaler's): the list is told ([`crate::host::HostList::note_recorded`]).
 pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
+    if let Some(list) = host_list(this) {
+        list.note_recorded();
+    }
+    setting(this, f);
+}
+
+/// [`with_state`] for a call that sets state and records no work: the
+/// list may still be left out of its submission as empty.
+fn setting(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
     let Some(list) = host_list(this) else { return };
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
@@ -196,6 +206,16 @@ pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
     unsafe { (*this.cast::<List>()).host.as_ref() }
 }
 
+/// [`host_list`] for a call that records work, an order or a count into
+/// it (a copy, clear, resolve, barrier, wait, query or value write): the
+/// list is told ([`crate::host::HostList::note_recorded`]), so that it is
+/// never left out of its submission as empty.
+fn recording<'a>(this: This) -> Option<&'a crate::host::HostList> {
+    let list = host_list(this)?;
+    list.note_recorded();
+    Some(list)
+}
+
 /// All the host lists a closed title list was recorded into, in order: its
 /// earlier parts (cut at its value writes and waits), then its current
 /// one. For a submission that runs them at once, which takes only lists
@@ -229,6 +249,7 @@ pub(crate) fn with_recording<R>(
     // SAFETY: one of our lists, by its table.
     let list = unsafe { &*this.cast::<List>() };
     let host = list.host.as_ref()?;
+    host.note_recorded();
     let mut state = list.state.lock().unwrap_or_else(|e| e.into_inner());
     Some(f(host, &mut state))
 }
@@ -251,8 +272,9 @@ impl Detached {
     }
 
     /// A host list of the layer's own, closed, as one taken from a title's list
-    /// (`crate::heapahead`).
+    /// (`crate::heapahead`): never left out of its submission as empty.
     pub(crate) fn own(host: crate::host::HostList) -> Detached {
+        host.note_recorded();
         Detached { host, _uploads: Vec::new(), _state: None }
     }
 }
@@ -480,6 +502,9 @@ fn cut(this: This, wait: ValueWait) {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .replay(host);
+        if !open.is_empty() {
+            host.note_recorded();
+        }
         crate::query::take_over(host, open);
     }
 }
@@ -583,6 +608,9 @@ fn end_at_write(this: This, address: u64, what: Written, bytes: usize) {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .replay(host);
+        if !open.is_empty() {
+            host.note_recorded();
+        }
         crate::query::take_over(host, open);
     }
     write(WRITE_ENDED);
@@ -1018,7 +1046,7 @@ const UAV_BARRIER: Barrier = Barrier {
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     let _zone = larp_tracy::zone_fine!("list: barrier");
-    if let Some(list) = host_list(this)
+    if let Some(list) = recording(this)
         && !barriers.is_null()
     {
         // SAFETY: the title passes `count` barriers.
@@ -1186,7 +1214,7 @@ extern "system" fn copy_buffer_region(
     len: u64,
 ) {
     let _zone = larp_tracy::zone_fine!("list: copy buffer region");
-    if let Some(list) = host_list(this)
+    if let Some(list) = recording(this)
         && let Some(to) = buffer_range(dst, dst_offset, len)
         && let Some(from) = buffer_range(src, src_offset, len)
         && !crate::rt::size_copied(list, to as usize, from as usize, len)
@@ -1212,7 +1240,7 @@ fn unlike(dst: This, src: This) -> bool {
 
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
     let _zone = larp_tracy::zone_fine!("list: copy resource");
-    let Some(list) = host_list(this) else {
+    let Some(list) = recording(this) else {
         return;
     };
     if let (Some(to), Some(from)) = (
@@ -1275,7 +1303,7 @@ extern "system" fn copy_texture_region(
     use windows::core::Interface;
     const FOOTPRINT: u32 = 1;
     // SAFETY: the title passes both locations (null is tolerated).
-    let (Some(list), Some(&dst), Some(&src)) = (host_list(this), unsafe { dst.as_ref() }, unsafe {
+    let (Some(list), Some(&dst), Some(&src)) = (recording(this), unsafe { dst.as_ref() }, unsafe {
         src.as_ref()
     }) else {
         return;
@@ -1512,7 +1540,7 @@ fn read_back(
         to.resource = buffer.as_raw().cast_const().cast();
         to.footprint = placed;
         let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
-        crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
+        crate::barriers::wait(list, crate::barriers::Wait::CopyBeforeFromTexture);
         // SAFETY: an open list; both locations in the host's layout, naming
         // a live texture and the live host copy, which the list keeps; the
         // footprint lies in the copy (checked above); the box is the
@@ -1568,7 +1596,7 @@ pub(crate) fn copy_into_block(
     footprint: windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
 ) -> bool {
     use windows::Win32::Graphics::Direct3D12::*;
-    let (Some(list), Some(texture)) = (host_list(this), crate::resource::host_resource(resource)) else {
+    let (Some(list), Some(texture)) = (recording(this), crate::resource::host_resource(resource)) else {
         return false;
     };
     #[cfg(feature = "diagnostics")]
@@ -1620,7 +1648,7 @@ extern "system" fn resolve(
     format: u32,
 ) {
     let _zone = larp_tracy::zone_fine!("list: resolve");
-    if let Some(list) = host_list(this)
+    if let Some(list) = recording(this)
         && let (Some(to), Some(from)) = (
             crate::resource::host_resource(dst),
             crate::resource::host_resource(src),
@@ -1689,7 +1717,7 @@ extern "system" fn clear_rtv(
     rects: *const Rect,
 ) {
     let _zone = larp_tracy::zone_fine!("list: clear");
-    let (Some(list), Some(record)) = (host_list(this), crate::descriptor::rtv_record(handle))
+    let (Some(list), Some(record)) = (recording(this), crate::descriptor::rtv_record(handle))
     else {
         return;
     };
@@ -1740,7 +1768,7 @@ extern "system" fn clear_dsv(
 ) {
     let _zone = larp_tracy::zone_fine!("list: clear");
     use windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS;
-    let (Some(list), Some(record)) = (host_list(this), crate::descriptor::dsv_record(handle))
+    let (Some(list), Some(record)) = (recording(this), crate::descriptor::dsv_record(handle))
     else {
         return;
     };
@@ -1784,7 +1812,7 @@ extern "system" fn clear_dsv(
 /// are title memory, copied at submission like buffer copies (if mapped).
 extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
     let _zone = larp_tracy::zone_fine!("list: copy memory");
-    if let Some(list) = host_list(this)
+    if let Some(list) = recording(this)
         && dst != 0
         && src != 0
         && !copy_owned(list, dst, src, len)
@@ -1862,14 +1890,14 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
 /// `BeginQuery(heap, type, index)`: an occlusion query runs on the host
 /// (`crate::query`).
 extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
-    if let Some(host) = host_list(this) {
+    if let Some(host) = recording(this) {
         crate::query::begin(host, heap, kind, index);
     }
 }
 
 /// `EndQuery(heap, type, index)`, likewise.
 extern "system" fn end_query(this: This, heap: This, kind: u32, index: u32) {
-    if let Some(host) = host_list(this) {
+    if let Some(host) = recording(this) {
         crate::query::end(host, heap, kind, index);
     }
 }
@@ -1904,7 +1932,7 @@ extern "system" fn resolve_queries(
         if offset + at.len() as u64 * 8 > size {
             return;
         }
-        if let Some(list) = host_list(this) {
+        if let Some(list) = recording(this) {
             list.queries().hold(answers);
         }
         for (i, &from) in at.iter().enumerate() {
@@ -1949,7 +1977,7 @@ static ALLOCATOR_FUNCTIONS: Table<24> = {
 extern "system" fn set_pipeline(this: This, pipeline: This) {
     let _zone = larp_tracy::zone_fine!("list: set pipeline");
     crate::pipeline::bound(pipeline);
-    with_state(this, |_, state| state.set_pipeline(pipeline));
+    setting(this, |_, state| state.set_pipeline(pipeline));
 }
 
 /// Pipeline syncs `(flags, control, address, size)`: the cache
@@ -1974,7 +2002,7 @@ extern "system" fn sync_wait(this: This, flags: u32, control: u32, _address: u64
         // SAFETY: the title passes one of our lists.
         unsafe { &*this.cast::<List>() }.syncs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
-    if let Some(list) = host_list(this) {
+    if let Some(list) = recording(this) {
         #[cfg(feature = "diagnostics")]
         crate::barriers::sync_seen(list, false, flags, control, "a global barrier ALL>ALL access COMMON>COMMON");
         crate::barriers::sync_wait(list);
@@ -2016,7 +2044,7 @@ extern "system" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mu
     let uploads = unsafe { &(*this.cast::<List>()).uploads };
     // Moving the vector keeps its heap block where it is.
     uploads.lock().unwrap_or_else(|e| e.into_inner()).push(block);
-    with_state(this, |_, s| s.upload_block(at as u64, size));
+    setting(this, |_, s| s.upload_block(at as u64, size));
     at
 }
 
@@ -2028,7 +2056,7 @@ extern "system" fn ignored_state(_: This) {}
 /// The title's draw state (decision 0007, step 3), kept for its draws or
 /// set on the host list at once. Without a host GPU these do nothing.
 mod state {
-    use super::{This, with_state};
+    use super::{This, setting, with_state};
     use crate::draw::{IndexView, VertexView};
     use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
@@ -2043,7 +2071,7 @@ mod state {
     }
 
     pub(super) extern "system" fn topology(this: This, topology: u32) {
-        with_state(this, |list, s| s.set_topology(list, topology));
+        setting(this, |list, s| s.set_topology(list, topology));
     }
     pub(super) extern "system" fn viewports(
         this: This,
@@ -2052,10 +2080,10 @@ mod state {
     ) {
         // (Through the draw state, which keeps them for the host list
         // that continues this one after a cut: `State::replay`.)
-        with_state(this, |list, s| s.set_viewports(list, items(viewports, count)));
+        setting(this, |list, s| s.set_viewports(list, items(viewports, count)));
     }
     pub(super) extern "system" fn scissors(this: This, count: u32, rects: *const RECT) {
-        with_state(this, |list, s| s.set_scissors(list, items(rects, count)));
+        setting(this, |list, s| s.set_scissors(list, items(rects, count)));
     }
     pub(super) extern "system" fn blend_factor(this: This, factor: *const [f32; 4]) {
         with_state(this, |list, s| {
@@ -2064,27 +2092,27 @@ mod state {
         });
     }
     pub(super) extern "system" fn stencil_ref(this: This, reference: u32) {
-        with_state(this, |list, s| s.set_stencil_ref(list, reference));
+        setting(this, |list, s| s.set_stencil_ref(list, reference));
     }
     pub(super) extern "system" fn depth_bounds(this: This, min: f32, max: f32) {
-        with_state(this, |list, s| s.set_depth_bounds(list, min, max));
+        setting(this, |list, s| s.set_depth_bounds(list, min, max));
     }
     pub(super) extern "system" fn quad_mask(this: This, mask: u64) {
-        with_state(this, |_, s| s.set_quad_mask(mask));
+        setting(this, |_, s| s.set_quad_mask(mask));
     }
     pub(super) extern "system" fn heaps(this: This, count: u32, heaps: *const This) {
-        with_state(this, |_, s| s.set_heaps(items(heaps, count)));
+        setting(this, |_, s| s.set_heaps(items(heaps, count)));
     }
     pub(super) extern "system" fn compute_table(this: This, slot: u32, handle: u64) {
         let _zone = larp_tracy::zone_fine!("list: table");
-        with_state(this, |_, s| s.set_table(true, slot, handle));
+        setting(this, |_, s| s.set_table(true, slot, handle));
     }
     pub(super) extern "system" fn graphics_table(this: This, slot: u32, handle: u64) {
         let _zone = larp_tracy::zone_fine!("list: table");
-        with_state(this, |_, s| s.set_table(false, slot, handle));
+        setting(this, |_, s| s.set_table(false, slot, handle));
     }
     pub(super) extern "system" fn compute_constant(this: This, slot: u32, value: u32, offset: u32) {
-        with_state(this, |_, s| s.set_constants(true, slot, &[value], offset));
+        setting(this, |_, s| s.set_constants(true, slot, &[value], offset));
     }
     pub(super) extern "system" fn graphics_constant(
         this: This,
@@ -2092,7 +2120,7 @@ mod state {
         value: u32,
         offset: u32,
     ) {
-        with_state(this, |_, s| s.set_constants(false, slot, &[value], offset));
+        setting(this, |_, s| s.set_constants(false, slot, &[value], offset));
     }
     pub(super) extern "system" fn compute_constants(
         this: This,
@@ -2102,7 +2130,7 @@ mod state {
         offset: u32,
     ) {
         let _zone = larp_tracy::zone_fine!("list: constants");
-        with_state(this, |_, s| {
+        setting(this, |_, s| {
             s.set_constants(true, slot, items(values, count), offset)
         });
     }
@@ -2114,7 +2142,7 @@ mod state {
         offset: u32,
     ) {
         let _zone = larp_tracy::zone_fine!("list: constants");
-        with_state(this, |_, s| {
+        setting(this, |_, s| {
             s.set_constants(false, slot, items(values, count), offset)
         });
     }
@@ -2123,13 +2151,13 @@ mod state {
         let _zone = larp_tracy::zone_fine!("list: root view");
         #[cfg(feature = "diagnostics")]
         crate::writers::view(true, slot, address, false);
-        with_state(this, |_, s| s.set_view(true, slot, address, 0));
+        setting(this, |_, s| s.set_view(true, slot, address, 0));
     }
     pub(super) extern "system" fn graphics_view(this: This, slot: u32, address: u64) {
         let _zone = larp_tracy::zone_fine!("list: root view");
         #[cfg(feature = "diagnostics")]
         crate::writers::view(false, slot, address, false);
-        with_state(this, |_, s| s.set_view(false, slot, address, 0));
+        setting(this, |_, s| s.set_view(false, slot, address, 0));
     }
     /// The size the engine's setter stored for a root view bound now on
     /// this thread (`crate::rootsize::bound`; 0: none, and always 0 on a
@@ -2152,27 +2180,27 @@ mod state {
     pub(super) extern "system" fn compute_srv(this: This, slot: u32, address: u64) {
         let _zone = larp_tracy::zone_fine!("list: root view");
         let size = root_size(true, false, slot, address);
-        with_state(this, |_, s| s.set_view(true, slot, address, size));
+        setting(this, |_, s| s.set_view(true, slot, address, size));
     }
     pub(super) extern "system" fn graphics_srv(this: This, slot: u32, address: u64) {
         let _zone = larp_tracy::zone_fine!("list: root view");
         let size = root_size(false, false, slot, address);
-        with_state(this, |_, s| s.set_view(false, slot, address, size));
+        setting(this, |_, s| s.set_view(false, slot, address, size));
     }
     pub(super) extern "system" fn compute_uav(this: This, slot: u32, address: u64) {
         let _zone = larp_tracy::zone_fine!("list: root view");
         let size = root_size(true, true, slot, address);
-        with_state(this, |_, s| s.set_view(true, slot, address, size));
+        setting(this, |_, s| s.set_view(true, slot, address, size));
     }
     pub(super) extern "system" fn graphics_uav(this: This, slot: u32, address: u64) {
         let _zone = larp_tracy::zone_fine!("list: root view");
         let size = root_size(false, true, slot, address);
-        with_state(this, |_, s| s.set_view(false, slot, address, size));
+        setting(this, |_, s| s.set_view(false, slot, address, size));
     }
     pub(super) extern "system" fn index_buffer(this: This, view: *const IndexView) {
         let _zone = larp_tracy::zone_fine!("list: index buffer");
         // SAFETY: the title passes a view or null.
-        with_state(this, |_, s| s.set_index_buffer(unsafe { view.as_ref() }));
+        setting(this, |_, s| s.set_index_buffer(unsafe { view.as_ref() }));
     }
     pub(super) extern "system" fn vertex_buffers(
         this: This,
@@ -2181,7 +2209,7 @@ mod state {
         views: *const VertexView,
     ) {
         let _zone = larp_tracy::zone_fine!("list: vertex buffers");
-        with_state(this, |_, s| {
+        setting(this, |_, s| {
             if views.is_null() {
                 s.clear_vertex_buffers(start, count);
             } else {
@@ -2531,7 +2559,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
         crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
     }
     if count > 0
-        && let Some(list) = host_list(this)
+        && let Some(list) = recording(this)
     {
         let _orders = crate::barriers::title_groups(list, count, groups);
         #[cfg(feature = "diagnostics")]
@@ -2613,7 +2641,7 @@ fn defer_write(this: This, address: u64, what: Written, bytes: usize) {
     if address == 0 {
         return;
     }
-    if let Some(list) = host_list(this) {
+    if let Some(list) = recording(this) {
         defer_write_on(list, address, what, bytes);
         return;
     }

@@ -832,14 +832,58 @@ pub(crate) extern "system" fn allocation_info(
     out
 }
 
-/// The newer description: the plain one, then a sampler feedback mip
-/// region (width, height, depth).
+/// The newer description (`D3D12_RESOURCE_DESC1`): the plain description's
+/// fields, then a sampler feedback mip region (width, height, depth) in
+/// what is the plain one's tail padding, 64 bytes in all. (Laid out as the
+/// plain description followed by the region it was 72, and every
+/// description past the first of an array was read 8 bytes per index
+/// late.)
 #[repr(C)]
 pub(crate) struct ResourceDesc1 {
-    desc: ResourceDesc,
+    dimension: u32,
+    alignment: u64,
+    width: u64,
+    height: u32,
+    depth_or_array_size: u16,
+    mip_levels: u16,
+    format: u32,
+    sample_count: u32,
+    sample_quality: u32,
+    layout: u32,
+    flags: u32,
     mip_region: [u32; 3],
 }
-const _: () = assert!(size_of::<ResourceDesc1>() == 72);
+const _: () = {
+    use std::mem::{align_of, offset_of};
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC1;
+    assert!(size_of::<ResourceDesc1>() == 64);
+    assert!(size_of::<ResourceDesc1>() == size_of::<D3D12_RESOURCE_DESC1>());
+    assert!(align_of::<ResourceDesc1>() == align_of::<D3D12_RESOURCE_DESC1>());
+    assert!(offset_of!(ResourceDesc1, width) == offset_of!(D3D12_RESOURCE_DESC1, Width));
+    assert!(offset_of!(ResourceDesc1, format) == offset_of!(D3D12_RESOURCE_DESC1, Format));
+    assert!(offset_of!(ResourceDesc1, flags) == offset_of!(D3D12_RESOURCE_DESC1, Flags));
+    assert!(offset_of!(ResourceDesc1, mip_region) == offset_of!(D3D12_RESOURCE_DESC1, SamplerFeedbackMipRegion));
+};
+
+impl ResourceDesc1 {
+    /// The plain description it holds (the mip region left out, as
+    /// before).
+    fn as_desc(&self) -> ResourceDesc {
+        ResourceDesc {
+            dimension: self.dimension,
+            alignment: self.alignment,
+            width: self.width,
+            height: self.height,
+            depth_or_array_size: self.depth_or_array_size,
+            mip_levels: self.mip_levels,
+            format: self.format,
+            sample_count: self.sample_count,
+            sample_quality: self.sample_quality,
+            layout: self.layout,
+            flags: self.flags,
+        }
+    }
+}
 
 /// Where one resource goes in [`allocation_info2`]'s placement.
 #[repr(C)]
@@ -865,7 +909,8 @@ pub(crate) extern "system" fn allocation_info2(
         // SAFETY: the title passes `count` descriptions.
         unsafe { std::slice::from_raw_parts(descs, count as usize) }
     };
-    let total = place(descs.iter().map(|d| &d.desc), |i, info| {
+    let plain: Vec<ResourceDesc> = descs.iter().map(ResourceDesc1::as_desc).collect();
+    let total = place(plain.iter(), |i, info| {
         if !each.is_null() {
             // SAFETY: the title passes room for `count` entries.
             unsafe { each.add(i).write(info) };
@@ -1171,6 +1216,92 @@ pub(crate) struct HostTexture {
 struct Layouts {
     all: u32,
     each: Vec<u32>,
+}
+
+impl Layouts {
+    fn new(layout: u32) -> Self {
+        Self { all: layout, each: Vec::new() }
+    }
+
+    /// As barrier ranges: the whole texture, or each subresource by its
+    /// index.
+    fn ranges(&self) -> Vec<([u32; 6], u32)> {
+        if self.each.is_empty() {
+            vec![(crate::barriers::WHOLE, self.all)]
+        } else {
+            self.each.iter().enumerate().map(|(i, &layout)| ([i as u32, 0, 0, 0, 0, 0], layout)).collect()
+        }
+    }
+
+    /// The subresources `sub` (a barrier's range) of a texture of `shape`
+    /// (mips, slices, planes) are in `layout` now. A range's counts may be
+    /// `u32::MAX` (all that remain): its ends are clamped to the shape, not
+    /// added past it. An index or range outside the shape, or a shape of no
+    /// subresources (or more than can be counted), changes nothing.
+    fn stated(&mut self, shape: [u32; 3], sub: [u32; 6], layout: u32) {
+        if sub[1] == 0 && sub[0] == u32::MAX {
+            self.all = layout;
+            self.each.clear();
+            return;
+        }
+        let [mips, slices, planes] = shape;
+        let Some(total) = (mips as usize).checked_mul(slices as usize).and_then(|n| n.checked_mul(planes as usize))
+        else {
+            return;
+        };
+        if total == 0 {
+            return;
+        }
+        if sub[1] == 0 {
+            let index = sub[0] as usize;
+            if index >= total {
+                return;
+            }
+            if self.each.is_empty() {
+                if self.all == layout {
+                    return;
+                }
+                self.each = vec![self.all; total];
+            }
+            if let Some(l) = self.each.get_mut(index) {
+                *l = layout;
+            }
+        } else {
+            let p_end = sub[4].saturating_add(sub[5]).min(planes);
+            let s_end = sub[2].saturating_add(sub[3]).min(slices);
+            let m_end = sub[0].saturating_add(sub[1]).min(mips);
+            if sub[4] >= p_end || sub[2] >= s_end || sub[0] >= m_end {
+                return;
+            }
+            if sub[4] == 0 && p_end == planes && sub[2] == 0 && s_end == slices && sub[0] == 0 && m_end == mips {
+                self.all = layout;
+                self.each.clear();
+                return;
+            }
+            if self.each.is_empty() {
+                if self.all == layout {
+                    return;
+                }
+                self.each = vec![self.all; total];
+            }
+            let mips_len = mips as usize;
+            let plane_stride = mips_len * (slices as usize);
+            for plane in sub[4]..p_end {
+                for slice in sub[2]..s_end {
+                    let row = (slice as usize) * mips_len + (plane as usize) * plane_stride;
+                    for mip in sub[0]..m_end {
+                        if let Some(l) = self.each.get_mut(row + (mip as usize)) {
+                            *l = layout;
+                        }
+                    }
+                }
+            }
+        }
+        if self.each.iter().all(|&l| l == layout) {
+            self.all = layout;
+            self.each.clear();
+        }
+    }
 }
 
 /// What a title texture has on the host: its host copy and, for a depth
@@ -1874,7 +2005,7 @@ impl HostTexture {
         HOST_TEXTURES[0].fetch_add(1, Relaxed);
         HOST_TEXTURES[1].fetch_add(bytes, Relaxed);
         HostTexture {
-            layouts: std::sync::Mutex::new(Layouts { all: layout, each: Vec::new() }),
+            layouts: std::sync::Mutex::new(Layouts::new(layout)),
             shape: shape_of(&texture, &desc),
             texture,
             bytes,
@@ -1919,47 +2050,13 @@ impl HostTexture {
     /// so far ([`HostTexture::layouts`]), as barrier ranges: the whole
     /// texture, or each subresource by its index.
     pub(crate) fn layouts(&self) -> Vec<([u32; 6], u32)> {
-        let layouts = self.layouts.lock().unwrap_or_else(|e| e.into_inner());
-        if layouts.each.is_empty() {
-            vec![(crate::barriers::WHOLE, layouts.all)]
-        } else {
-            layouts.each.iter().enumerate().map(|(i, &layout)| ([i as u32, 0, 0, 0, 0, 0], layout)).collect()
-        }
+        self.layouts.lock().unwrap_or_else(|e| e.into_inner()).ranges()
     }
 
     /// A barrier of the title's in a list now submitted leaves the
     /// subresources `sub` (a barrier's range) in host layout `layout`.
     pub(crate) fn stated(&self, sub: [u32; 6], layout: u32) {
-        let [mips, slices, planes] = self.shape;
-        let mut layouts = self.layouts.lock().unwrap_or_else(|e| e.into_inner());
-        if sub[1] == 0 && sub[0] == u32::MAX {
-            layouts.all = layout;
-            layouts.each.clear();
-            return;
-        }
-        if layouts.each.is_empty() {
-            if layouts.all == layout {
-                return;
-            }
-            layouts.each = vec![layouts.all; (mips * slices * planes) as usize];
-        }
-        if sub[1] == 0 {
-            if let Some(l) = layouts.each.get_mut(sub[0] as usize) {
-                *l = layout;
-            }
-        } else {
-            for plane in sub[4]..(sub[4] + sub[5]).min(planes) {
-                for slice in sub[2]..(sub[2] + sub[3]).min(slices) {
-                    for mip in sub[0]..(sub[0] + sub[1]).min(mips) {
-                        layouts.each[(mip + slice * mips + plane * mips * slices) as usize] = layout;
-                    }
-                }
-            }
-        }
-        if layouts.each.iter().all(|&l| l == layout) {
-            layouts.all = layout;
-            layouts.each.clear();
-        }
+        self.layouts.lock().unwrap_or_else(|e| e.into_inner()).stated(self.shape, sub, layout);
     }
 
     /// Its mips, array slices and planes.
@@ -3023,13 +3120,19 @@ static PLACED_TEXTURES: std::sync::Mutex<std::collections::BTreeMap<(u64, [u32; 
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 /// The placed textures asked for with filler words set, as asked
-/// (address and description): for [`PLACED_TWINS`].
+/// (address and description): for [`PLACED_TWINS`]. Diagnostics builds
+/// only: the filler is whatever the title's stack held, so the set gets an
+/// entry for every value ever seen there and none ever leaves it, a second
+/// lock and a compare of 15 words down a tree at every ask with filler, and
+/// only the memory line (diagnostics) reads the count.
+#[cfg(feature = "diagnostics")]
 static PLACED_RAW: std::sync::Mutex<std::collections::BTreeSet<(u64, [u32; 14])>> =
     std::sync::Mutex::new(std::collections::BTreeSet::new());
 
 /// Placed textures asked for a second time with other filler words in
 /// their description: each was a second resource and host copy before the
 /// filler was left out of the key ([`texture_at`]).
+#[cfg(feature = "diagnostics")]
 static PLACED_TWINS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// See [`PLACED_TWINS`]. Read by the memory line (`crate::copystat`).
@@ -3105,12 +3208,14 @@ pub(crate) fn first_mip(view: &[u32]) -> u32 {
 /// The resource for a texture placed at `address` with the resource
 /// description `desc` (as words), made on first use.
 pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
+    #[cfg(feature = "diagnostics")]
     let raw = *desc;
     let key = placed_desc_key(desc);
     let desc = &key;
     let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
     // How many resources the filler alone would have added (a count for
-    // the log: `placed_filler_twins`).
+    // the log: `placed_filler_twins`; diagnostics builds, [`PLACED_RAW`]).
+    #[cfg(feature = "diagnostics")]
     if raw != key {
         let mut seen = PLACED_RAW.lock().unwrap_or_else(|e| e.into_inner());
         if seen.insert((address, raw)) {
@@ -3388,3 +3493,108 @@ static RESOURCE_FUNCTIONS: Table<32> = {
     f[14] = heap_properties as *const (); // 0x70
     Table(f)
 };
+
+#[cfg(test)]
+mod layout_tests {
+    use super::Layouts;
+
+    #[test]
+    fn stated_saturates_overflowing_subresource_ranges() {
+        let shape = [4, 3, 2];
+        let mut layouts = Layouts::new(10);
+
+        // A first mip, slice or plane past 0 with a count of `u32::MAX`
+        // is clamped to the shape, neither overflowing nor wrapping.
+        layouts.stated(shape, [1, u32::MAX, 0, 1, 0, 1], 20);
+        let ranges = layouts.ranges();
+        assert_eq!(ranges.len(), 24);
+        assert_eq!(ranges[0].1, 10);
+        assert_eq!(ranges[1].1, 20);
+        assert_eq!(ranges[2].1, 20);
+        assert_eq!(ranges[3].1, 20);
+        assert!(ranges[4..].iter().all(|&(_, l)| l == 10));
+
+        layouts.stated(shape, [0, 1, 1, u32::MAX, 0, 1], 30);
+        let ranges = layouts.ranges();
+        assert_eq!(ranges[0].1, 10);
+        assert_eq!(ranges[4].1, 30);
+        assert_eq!(ranges[8].1, 30);
+        assert_eq!(ranges[12].1, 10);
+
+        layouts.stated(shape, [0, 1, 0, 1, 1, u32::MAX], 40);
+        let ranges = layouts.ranges();
+        assert_eq!(ranges[12].1, 40);
+        assert_eq!(ranges[16].1, 10);
+    }
+
+    #[test]
+    fn stated_collapses_full_ranges_and_whole_barrier() {
+        let shape = [3, 2, 2];
+        let mut layouts = Layouts::new(1);
+
+        layouts.stated(shape, [0, 3, 0, 2, 0, 2], 7);
+        assert_eq!(layouts.ranges(), vec![(crate::barriers::WHOLE, 7)]);
+
+        // One subresource apart, then whole again by a clamped full range
+        // and by the whole texture.
+        layouts.stated(shape, [2, 0, 0, 0, 0, 0], 8);
+        assert_eq!(layouts.ranges().len(), 12);
+
+        layouts.stated(shape, [0, u32::MAX, 0, u32::MAX, 0, u32::MAX], 5);
+        assert_eq!(layouts.ranges(), vec![(crate::barriers::WHOLE, 5)]);
+
+        layouts.stated(shape, [1, 0, 0, 0, 0, 0], 6);
+        assert_eq!(layouts.ranges().len(), 12);
+        layouts.stated(shape, crate::barriers::WHOLE, 9);
+        assert_eq!(layouts.ranges(), vec![(crate::barriers::WHOLE, 9)]);
+    }
+
+    #[test]
+    fn stated_ignores_empty_out_of_range_and_overflowing_shapes() {
+        let shape = [4, 2, 1];
+        let mut layouts = Layouts::new(1);
+
+        layouts.stated(shape, [99, 0, 0, 0, 0, 0], 2);
+        layouts.stated(shape, [4, 1, 0, 1, 0, 1], 2);
+        layouts.stated(shape, [0, 1, 2, 1, 0, 1], 2);
+        layouts.stated(shape, [0, 1, 0, 1, 1, 1], 2);
+        assert_eq!(layouts.ranges(), vec![(crate::barriers::WHOLE, 1)]);
+
+        let mut degenerate = Layouts::new(3);
+        degenerate.stated([0, 1, 1], [0, 1, 0, 1, 0, 1], 4);
+        assert_eq!(degenerate.ranges(), vec![(crate::barriers::WHOLE, 3)]);
+
+        degenerate.stated([u32::MAX, u32::MAX, u32::MAX], [0, 1, 0, 1, 0, 1], 4);
+        assert_eq!(degenerate.ranges(), vec![(crate::barriers::WHOLE, 3)]);
+    }
+}
+
+#[cfg(test)]
+mod resource_desc1_tests {
+    use super::ResourceDesc1;
+    use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC1, D3D12_RESOURCE_DIMENSION_BUFFER};
+
+    /// An array of the host's descriptions reads element by element: each
+    /// one's fields, not the bytes 8 bytes per index further on.
+    #[test]
+    fn an_array_of_descriptions_reads_at_the_host_stride() {
+        let descs: [D3D12_RESOURCE_DESC1; 3] = std::array::from_fn(|i| D3D12_RESOURCE_DESC1 {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: 0x1000 * (i as u64 + 1),
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Flags: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAGS(i as i32),
+            ..Default::default()
+        });
+        // SAFETY: the same layout (checked at compile time), three of them.
+        let ours = unsafe { std::slice::from_raw_parts(descs.as_ptr().cast::<ResourceDesc1>(), 3) };
+        for (i, d) in ours.iter().enumerate() {
+            let plain = d.as_desc();
+            assert_eq!(plain.width, 0x1000 * (i as u64 + 1));
+            assert_eq!(plain.height, 1);
+            assert_eq!(plain.flags, i as u32);
+            assert_eq!(plain.dimension, D3D12_RESOURCE_DIMENSION_BUFFER.0 as u32);
+        }
+    }
+}

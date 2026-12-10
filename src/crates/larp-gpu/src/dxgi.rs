@@ -219,18 +219,30 @@ struct Mode {
 }
 const _: () = assert!(size_of::<Mode>() == 32);
 
+/// An output size the title does not list among its own display modes,
+/// listed in its place for this run (`apps/larp` `hooks.rs`
+/// `display_mode`): the display reports it, so the title finds its output
+/// listed and makes everything at that size from the start.
+static LISTED_OUTPUT: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
+
+/// Has the display report `width` x `height`: an output the title does not
+/// list, written over its SDR mode for this run. Call before the title asks
+/// for its display modes; the first call wins.
+pub fn report_display_size(width: u32, height: u32) {
+    let _ = LISTED_OUTPUT.set((width, height));
+}
+
 /// The size of the display the console reports: 3840x2160 (a console
 /// reports the television it is plugged into: a Series X on a 1080p set
-/// lists a 1080p mode).
+/// lists a 1080p mode), or the output the title does not list, where one
+/// was listed for this run ([`report_display_size`]).
 /// shortcut: not yet the host display's own size; make it so once a title
 /// is seen to render for the mode it is given.
 fn display_size() -> (u32, u32) {
-    static SIZE: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
-    *SIZE.get_or_init(|| {
-        let size = (3840, 2160);
-        tracing::info!(width = size.0, height = size.1, "display: the mode reported to the title");
-        size
-    })
+    let size = LISTED_OUTPUT.get().copied().unwrap_or((3840, 2160));
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| tracing::info!(width = size.0, height = size.1, "display: the mode reported to the title"));
+    size
 }
 
 /// The console's mode list: one 4K mode at 60 Hz (the title looks

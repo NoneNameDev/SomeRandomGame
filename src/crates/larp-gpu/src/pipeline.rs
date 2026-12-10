@@ -130,7 +130,8 @@ pub(crate) struct Translated {
     /// ([`stores_images`]); true when its code is not known.
     pub(crate) stores_images: bool,
     /// A compute program's thread-group size on the console (`numthreads`;
-    /// a host group runs one console group, whatever its own size).
+    /// a host group runs one console group, whatever its own size, or
+    /// several with `LARP_GROUP_FUSE`: `crate::draw::group_fuse`).
     pub(crate) threads: Option<[u32; 3]>,
     /// Its code is a replacement's (`crate::shader_replace`), not the translation's.
     pub(crate) replaced: bool,
@@ -221,6 +222,10 @@ impl Shader {
                         "shader: does not translate, its pipelines' draws are dropped"
                     ),
                 }
+                // (The offline preparation lists them by reason.)
+                if let Err(e) = &done {
+                    prepare::untranslated(&self.hash, self.stage, false, e);
+                }
                 if let Some(e) = larp_shader::emit::live_quads_fell_back() {
                     tracing::debug!(
                         hash = %self.hash,
@@ -293,6 +298,7 @@ impl Shader {
                         Some(t)
                     }
                     Err(e) => {
+                        prepare::untranslated(&self.hash, self.stage, true, &e);
                         tracing::warn!(
                             hash = %self.hash,
                             error = %e,
@@ -937,6 +943,8 @@ mod blobs;
 mod created;
 pub(crate) mod host;
 mod make;
+/// The title's recorded shaders and pipelines made ready before a run (`larp prepare-shaders`).
+pub mod prepare;
 pub(crate) mod samplers;
 
 /// Has the blobs' writer append to the lists of the title's creations

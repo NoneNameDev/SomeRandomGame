@@ -57,6 +57,30 @@ fn barrier_uav_on() -> bool {
     once_on!("LARP_BARRIER_UAV")
 }
 
+/// `LARP_CLASS_SHORT` (default ON; `=0` disables): a class compare (`v_cmp_class_f32/f16`)
+/// whose mask is a constant naming each class for both signs alike is one
+/// compare of the magnitude's bits with infinity's ([`class_by_magnitude`])
+/// in place of the full class decode (~22 operations). Bit-exact: the classes
+/// are read from the same bits. Every mask in the title's programs (32,763
+/// sites) is one of the four.
+pub(super) fn class_short_on() -> bool {
+    once_on!("LARP_CLASS_SHORT")
+}
+
+/// For a constant class mask, the unsigned compare of `bits & !sign` against
+/// infinity's bits that answers it, when the mask names each class for both
+/// signs alike: NaN (3), infinity (0x204), finite (0x1f8), NaN or infinity
+/// (0x207). (Bits past the tenth name no class.)
+pub(super) fn class_by_magnitude(mask: u32) -> Option<u8> {
+    match mask & 0x3ff {
+        0x003 => Some(pred::IUGT),
+        0x204 => Some(pred::EQ),
+        0x1f8 => Some(pred::IULT),
+        0x207 => Some(pred::IUGE),
+        _ => None,
+    }
+}
+
 /// The zero test a legacy product keeps ([`Lower::legacy_mul_lever`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ZeroTest {

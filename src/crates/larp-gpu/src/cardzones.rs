@@ -104,6 +104,58 @@ pub(crate) const START: &str = "list start, before a draw or dispatch";
 
 /// Whether the card's time is summed by what ran (`LARP_CARD_TIMES`
 /// set and not 0).
+// What [`EVENTS`] counts, with the sums on: the orderings and changes of
+// kind of work on host lists that a card can pay for apart from the work
+// itself (measured on an RTX 3060: a global barrier of any access to any
+// about 4 us, one naming a target's or depth texture's access or a change
+// of targets about 1.5 us, a draw after a dispatch after a draw 5 to 8 us).
+pub(crate) const BARRIER_CALLS: usize = 0;
+pub(crate) const GLOBALS: usize = 1;
+pub(crate) const GLOBALS_ANY: usize = 2;
+pub(crate) const GLOBALS_TARGET: usize = 3;
+pub(crate) const TEXTURES: usize = 4;
+pub(crate) const TEXTURES_ANY: usize = 5;
+pub(crate) const TEXTURES_TARGET: usize = 6;
+pub(crate) const TEXTURES_SAME_LAYOUT: usize = 7;
+pub(crate) const WAIT_CLAMP_AFTER: usize = 8;
+pub(crate) const WAIT_COPY_BEFORE: usize = 9;
+pub(crate) const WAIT_COPY_BETWEEN: usize = 10;
+pub(crate) const WAIT_COPY_AFTER: usize = 11;
+pub(crate) const TITLE_GIVEN_ANY: usize = 12;
+pub(crate) const TARGET_SETS: usize = 13;
+pub(crate) const LAYER_DISPATCHES: usize = 14;
+const DISPATCHES: usize = 15;
+const TO_COMPUTE: usize = 16;
+const TO_DRAWS: usize = 17;
+static EVENTS: [AtomicU64; 18] = [const { AtomicU64::new(0) }; 18];
+
+/// `n` more of the event `what` (one of the indices above) on a host list.
+pub(crate) fn note(what: usize, n: u64) {
+    if n != 0 && times() {
+        EVENTS[what].fetch_add(n, Ordering::Relaxed);
+    }
+}
+
+/// A draw (`compute` false) or a dispatch is recorded next on the host
+/// list `list` (its address): counted where the kind changes within the
+/// list, as the thread recording it sees it (a thread records one list at
+/// a time; a list taken up again after another counts no change).
+pub(crate) fn note_work(list: usize, compute: bool) {
+    if !times() {
+        return;
+    }
+    thread_local! {
+        static LAST: Cell<(usize, bool)> = const { Cell::new((0, false)) };
+    }
+    if compute {
+        EVENTS[DISPATCHES].fetch_add(1, Ordering::Relaxed);
+    }
+    let (was, was_compute) = LAST.replace((list, compute));
+    if was == list && was_compute != compute {
+        EVENTS[if compute { TO_COMPUTE } else { TO_DRAWS }].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 pub(crate) fn times() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("LARP_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0"))
@@ -905,6 +957,7 @@ pub(crate) fn report() {
         }
     }
     all.sort_by(|a, b| b.0.total_cmp(&a.0));
+    write_all_kinds(frames, queues[0].0, &all);
     let heaviest: Vec<String> =
         all.iter().take(40).map(|(ms, n, longest, name)| format!("{name} {ms:.3} ({n:.1}, {longest:.3})")).collect();
     let mut last_stage: Vec<(String, f64)> = last_stage.into_iter().collect();
@@ -924,6 +977,45 @@ pub(crate) fn report() {
         last_stage.len(),
         draws.join("; ")
     );
+    let mesh: Vec<f64> = MESH.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    tracing::info!(
+        "mesh dispatches (LARP_CARD_TIMES), per frame over {frames:.0} frames: {:.0} dispatches of {:.0} groups in all; by their \
+         groups: {:.0} of 1, {:.0} of 2 to 4, {:.0} of 5 to 16, {:.0} of 17 to 64, {:.0} of more",
+        mesh[0],
+        mesh[1],
+        mesh[2],
+        mesh[3],
+        mesh[4],
+        mesh[5],
+        mesh[6]
+    );
+    let e: Vec<f64> = EVENTS.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    tracing::info!(
+        "orderings on host lists (LARP_CARD_TIMES), per frame over {frames:.0} frames: {:.0} Barrier calls of {:.0} global barriers \
+         ({:.0} of any access to any, {:.0} naming a target's or depth texture's access) and {:.0} texture barriers ({:.0} of any \
+         access to any, {:.0} naming a target's or depth texture's access, {:.0} between one layout); of the global ones the \
+         layer's own waits: {:.0} after a clamp, {:.0} before a copy, {:.0} between copies, {:.0} after a copy; {:.0} title \
+         entries given any access; {:.0} sets of targets; {:.0} dispatches ({:.0} the layer's own) with {:.0} changes from draws \
+         to dispatches and {:.0} back within a list",
+        e[BARRIER_CALLS],
+        e[GLOBALS],
+        e[GLOBALS_ANY],
+        e[GLOBALS_TARGET],
+        e[TEXTURES],
+        e[TEXTURES_ANY],
+        e[TEXTURES_TARGET],
+        e[TEXTURES_SAME_LAYOUT],
+        e[WAIT_CLAMP_AFTER],
+        e[WAIT_COPY_BEFORE],
+        e[WAIT_COPY_BETWEEN],
+        e[WAIT_COPY_AFTER],
+        e[TITLE_GIVEN_ANY],
+        e[TARGET_SETS],
+        e[DISPATCHES],
+        e[LAYER_DISPATCHES],
+        e[TO_COMPUTE],
+        e[TO_DRAWS]
+    );
     crate::framewaits::report(frames);
     crate::tablefill::report(frames);
     crate::descriptor::stage::ways::report(frames);
@@ -934,6 +1026,67 @@ pub(crate) fn report() {
             stood.join("; ")
         );
     }
+}
+
+/// With the sums on: the mesh dispatches sent to host lists since the last
+/// report, their groups, and the dispatches by their group count (1, 2 to
+/// 4, 5 to 16, 17 to 64, more). What a mesh program costs the card is by
+/// the group.
+static MESH: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
+/// A mesh dispatch of `groups` groups went to a host list.
+pub(crate) fn note_mesh(groups: u32) {
+    if !times() {
+        return;
+    }
+    MESH[0].fetch_add(1, Ordering::Relaxed);
+    MESH[1].fetch_add(u64::from(groups), Ordering::Relaxed);
+    let class = match groups {
+        0..=1 => 2,
+        2..=4 => 3,
+        5..=16 => 4,
+        17..=64 => 5,
+        _ => 6,
+    };
+    MESH[class].fetch_add(1, Ordering::Relaxed);
+}
+
+/// `LARP_CARD_TIMES_FILE` (a path; unset: nothing written): every kind of a
+/// report, not the heaviest forty alone, appended to the file as one block
+/// a report: a line `# <UTC time of day> frames <n> graphics <ms a frame>
+/// kinds <n>`, then a line a kind, heaviest first, tab-separated: ms a
+/// frame, stretches a frame, the longest stretch in ms, the name. For
+/// frames whose time lies in many light kinds (a city's materials).
+fn write_all_kinds(frames: f64, graphics_ms: f64, all: &[(f64, f64, f64, String)]) {
+    static FILE: OnceLock<Option<Mutex<std::io::BufWriter<std::fs::File>>>> = OnceLock::new();
+    let file = FILE.get_or_init(|| {
+        let path = std::env::var_os("LARP_CARD_TIMES_FILE").filter(|p| !p.is_empty())?;
+        match std::fs::File::create(&path) {
+            Ok(f) => Some(Mutex::new(std::io::BufWriter::new(f))),
+            Err(e) => {
+                tracing::warn!("LARP_CARD_TIMES_FILE: {} not made: {e}", std::path::Path::new(&path).display());
+                None
+            }
+        }
+    });
+    let Some(file) = file else {
+        return;
+    };
+    use std::io::Write;
+    let mut out = file.lock().unwrap_or_else(|e| e.into_inner());
+    let day = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() % 86_400);
+    let _ = writeln!(
+        out,
+        "# {:02}:{:02}:{:02} frames {frames:.0} graphics {graphics_ms:.3} kinds {}",
+        day / 3600,
+        day / 60 % 60,
+        day % 60,
+        all.len()
+    );
+    for (ms, n, longest, name) in all {
+        let _ = writeln!(out, "{ms:.4}\t{n:.2}\t{longest:.3}\t{name}");
+    }
+    let _ = out.flush();
 }
 
 /// What the name of a graphics pipeline's work starts with ([`pipeline`];

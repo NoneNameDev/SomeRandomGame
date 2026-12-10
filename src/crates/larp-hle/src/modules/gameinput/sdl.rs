@@ -56,6 +56,8 @@ const RUMBLE_RESEND: Duration = Duration::from_secs(1);
 const TRIGGER_DOWN: i16 = 16384;
 
 const SDL_INIT_GAMEPAD: u32 = 0x2000;
+/// The USB vendor id of Sony's pads.
+const SONY: u16 = 0x054C;
 
 /// `SDL_GamepadButton` by position (south: Xbox A, PlayStation cross), and
 /// our bit for it. Not given to the title: guide, touchpad, paddles, misc.
@@ -457,6 +459,7 @@ impl Thread<'_> {
             // SAFETY: an open gamepad, closed once.
             unsafe { (self.api.close_gamepad)(pad.gamepad) };
             self.pads[slot] = None;
+            super::set_playstation_slot(slot, false);
             lock(&self.shared.pads)[slot] = None;
         }
         self.refused.retain(|id| listed.contains(id));
@@ -483,9 +486,12 @@ impl Thread<'_> {
             tracing::info!(slot, "host pads: connected: {name}");
             let raw = Raw::read(&self.api, gamepad);
             // SAFETY: an open gamepad.
-            let dualsense = unsafe {
-                super::dualsense::is_dualsense((self.api.get_gamepad_vendor)(gamepad), (self.api.get_gamepad_product)(gamepad))
-            };
+            let (vendor, product) =
+                unsafe { ((self.api.get_gamepad_vendor)(gamepad), (self.api.get_gamepad_product)(gamepad)) };
+            let dualsense = super::dualsense::is_dualsense(vendor, product);
+            // Any Sony pad (DualShock 4, DualSense, Edge): its prompts are
+            // PlayStation symbols (`LARP_PROMPTS=auto`).
+            super::set_playstation_slot(slot, vendor == SONY);
             if dualsense && let Some([r, g, b]) = super::dualsense::lightbar() {
                 // SAFETY: as above.
                 let set = unsafe { (self.api.set_gamepad_led)(gamepad, r, g, b) };
@@ -602,6 +608,9 @@ impl Thread<'_> {
 
     /// Closes the pads and stops SDL.
     fn stop(&mut self) {
+        for slot in 0..PADS {
+            super::set_playstation_slot(slot, false);
+        }
         for pad in self.pads.iter_mut().filter_map(Option::take) {
             // SAFETY: an open gamepad, closed once.
             unsafe { (self.api.close_gamepad)(pad.gamepad) };

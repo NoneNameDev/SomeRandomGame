@@ -15,7 +15,7 @@ $here  = Split-Path -Parent $bin
 $ini   = Join-Path $here 'options.ini'
 $opt   = Read-Options $ini
 $state = Join-Path $here 'gui.json'
-$saved = @{ console = 's'; intro = $false; diag = $false; lang = 'en' }
+$saved = @{ console = 's'; intro = $false; diag = $false; lang = 'en'; libs_declined = @() }
 if (Test-Path -LiteralPath $state) {
     try {
         $j = Get-Content -LiteralPath $state -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -23,10 +23,14 @@ if (Test-Path -LiteralPath $state) {
         if ($null -ne $j.intro)   { $saved.intro   = [bool]$j.intro }
         if ($null -ne $j.diag)    { $saved.diag    = [bool]$j.diag }
         if ($null -ne $j.lang -and "$($j.lang)" -in @('en', 'ru')) { $saved.lang = "$($j.lang)" }
+        if ($null -ne $j.libs_declined) { $saved.libs_declined = @($j.libs_declined | ForEach-Object { "$_" }) }
     } catch { }
 }
 if ($env:LARP_GUI_LANG -in @('en', 'ru')) { $saved.lang = $env:LARP_GUI_LANG }
 $script:lang = $saved.lang
+# The sets of libraries (libraries.ps1) the user said no to when the launcher offered them: not
+# offered again at a start; the Libraries page still downloads them.
+$script:libsDeclined = @($saved.libs_declined)
 
 # ==============================================================================
 # LOCALIZATION (EN default / RU)
@@ -71,7 +75,7 @@ $I18N = @{
         opt_console      = @('Xbox Series S (higher FPS, lower VRAM)', 'Xbox Series X (higher quality)')
         lbl_res          = 'Output Resolution'
         hint_res         = 'Applied at startup (LARP_RESOLUTION). 1664×936 saves ~25% GPU load.'
-        opt_res          = @('Game default', '3840×2160 (4K)', '2560×1440 (QHD)', '1920×1080 (Full HD)', '1664×936 (Best for RTX 3060)', '1280×720 (HD)')
+        opt_res          = @('Game default', '3840×2160 (4K)', '2560×1440 (QHD)', '1920×1080 (Full HD)', '1664×936 (Best for RTX 3060)', '1280×720 (HD)', '2560×1600 (16:10)', '1920×1200 (16:10)', '3440×1440 (21:9)')
         lbl_rate         = 'Target Frame Rate'
         hint_rate        = 'Sets game tick interval & FPS cap (LARP_FRAME_RATE). 30 gives smooth pacing.'
         opt_rate         = @('30 FPS (locked console pacing)', '40 FPS (balanced)', '60 FPS (uncapped / FG)')
@@ -99,7 +103,11 @@ $I18N = @{
         chk_frame_tweaks = 'Frame work from bandaid: descriptor heap pass ahead of the frame, graphics heap copied without its lock'
         chk_inplace      = 'Graphics heap copies read by the GPU from game memory, no CPU copy (bandaid INPLACE)'
         chk_ccd          = 'Keep game threads on one CPU chiplet (Ryzen 9: 8 of 16 cores) - try on and off'
+        chk_rt_off       = 'Ray tracing off: rays hit nothing, so more frames but no ray-traced shadows (next start)'
         chk_ds_triggers  = 'DualSense adaptive triggers and lightbar (from the game''s own pad effects)'
+        lbl_prompts      = 'In-game button prompts (LARP_PROMPTS)'
+        hint_prompts     = 'Auto follows the last device used: key caps after keyboard & mouse, PlayStation symbols after a DualSense / DualShock 4 (read through SDL3.dll), Xbox after another pad.'
+        opt_prompts      = @('Auto (last device used)', 'Xbox', 'PlayStation', 'Keyboard & mouse (key caps)')
         chk_perf         = 'Show F9 performance overlay on startup'
         chk_intro        = 'Play intro video (-Intro)'
         chk_diag         = 'Diagnostics build (larp-diag.exe — MUCH lower FPS, debugging only!)'
@@ -154,7 +162,13 @@ $I18N = @{
         kb_status_def    = 'Restored default larp bindings.ini preset (click Save or PLAY).'
 
         card_libs_t      = 'Upscaling & Frame Generation Libraries'
-        card_libs_s      = 'DLSS, Streamline (DLSS FG) and AMD FSR are downloaded into bin\ via configure.cmd.'
+        card_libs_s      = 'DLSS, Streamline (DLSS frame generation, RTX 40/50) and AMD FSR are not part of the package: Download fetches each from its official repository into bin\.'
+        lib_get          = 'Download'
+        lib_downloading  = 'Downloading... {0} MB'
+        lib_waiting      = 'Waiting'
+        lib_done         = 'Libraries downloaded.'
+        lib_failed       = "A library was not downloaded:`n`n{0}`n`nThe game runs without it. The Tools page downloads it again."
+        lib_offer        = "These libraries are not in bin\ yet and your graphics card can use them:`n`n{0}`n`nThey come from NVIDIA's and AMD's official GitHub repositories and each file is checked. Download them now?"
         lib_installed    = 'Installed'
         lib_missing      = 'Missing {0} file(s)'
         lib_meta         = 'Folder: bin\{0}  |  Source: {1}'
@@ -241,7 +255,7 @@ $I18N = @{
         opt_console      = @('Xbox Series S (выше FPS, меньше VRAM)', 'Xbox Series X (выше качество)')
         lbl_res          = 'Выходное разрешение'
         hint_res         = 'Задаётся при запуске (LARP_RESOLUTION). 1664×936 снимает ~25% нагрузки с GPU.'
-        opt_res          = @('Как в настройках игры', '3840×2160 (4K)', '2560×1440 (QHD)', '1920×1080 (Full HD)', '1664×936 (Оптимум для RTX 3060)', '1280×720 (HD)')
+        opt_res          = @('Как в настройках игры', '3840×2160 (4K)', '2560×1440 (QHD)', '1920×1080 (Full HD)', '1664×936 (Оптимум для RTX 3060)', '1280×720 (HD)', '2560×1600 (16:10)', '1920×1200 (16:10)', '3440×1440 (21:9)')
         lbl_rate         = 'Целевой лимит FPS'
         hint_rate        = 'Управляет шагом игрового времени (LARP_FRAME_RATE). 30 даёт ровный фреймпейсинг.'
         opt_rate         = @('30 FPS (ровный консольный лок)', '40 FPS (баланс)', '60 FPS (максимум / FG)')
@@ -269,7 +283,11 @@ $I18N = @{
         chk_frame_tweaks = 'Работа кадра из bandaid: проход по таблице дескрипторов до кадра, копии графической кучи без блокировки'
         chk_inplace      = 'Копии графической кучи видеокарта читает прямо из памяти игры, без копии процессором (bandaid INPLACE)'
         chk_ccd          = 'Потоки игры на одном чиплете процессора (Ryzen 9: 8 из 16 ядер) - проверьте вкл. и выкл.'
+        chk_rt_off       = 'Выключить трассировку лучей: лучи ни во что не попадают, кадров больше, теней от трассировки нет (со следующего запуска)'
         chk_ds_triggers  = 'Адаптивные курки и подсветка DualSense (по эффектам самой игры)'
+        lbl_prompts      = 'Значки кнопок в игре (LARP_PROMPTS)'
+        hint_prompts     = 'Авто: по последнему использованному устройству — клавиши после клавиатуры и мыши, символы PlayStation после DualSense / DualShock 4 (через SDL3.dll), Xbox после другого геймпада.'
+        opt_prompts      = @('Авто (последнее устройство)', 'Xbox', 'PlayStation', 'Клавиатура и мышь (клавиши)')
         chk_perf         = 'Показывать панель производительности (F9) сразу при запуске'
         chk_intro        = 'Показывать вступительный ролик (-Intro)'
         chk_diag         = 'Диагностическая сборка (larp-diag.exe — СИЛЬНО снижает FPS, только для отладки!)'
@@ -324,7 +342,13 @@ $I18N = @{
         kb_status_def    = 'Восстановлены стандартные клавиши larp (нажмите Сохранить или ИГРАТЬ).'
 
         card_libs_t      = 'Библиотеки апскейлинга и генерации кадров'
-        card_libs_s      = 'DLSS, Streamline (DLSS FG) и AMD FSR загружаются в bin\ через configure.cmd.'
+        card_libs_s      = 'DLSS, Streamline (генерация кадров DLSS, RTX 40/50) и AMD FSR в пакет не входят: кнопка «Скачать» берёт каждую из официального репозитория в bin\.'
+        lib_get          = 'Скачать'
+        lib_downloading  = 'Загрузка... {0} МБ'
+        lib_waiting      = 'В очереди'
+        lib_done         = 'Библиотеки скачаны.'
+        lib_failed       = "Библиотека не скачана:`n`n{0}`n`nИгра работает и без неё. Скачать снова можно на странице инструментов."
+        lib_offer        = "Этих библиотек ещё нет в bin\, а ваша видеокарта может их использовать:`n`n{0}`n`nОни берутся из официальных репозиториев NVIDIA и AMD на GitHub, каждый файл проверяется. Скачать сейчас?"
         lib_installed    = 'Установлено'
         lib_missing      = 'Не хватает {0} ф.'
         lib_meta         = 'Папка: bin\{0}  |  Источник: {1}'
@@ -375,6 +399,17 @@ $I18N = @{
 }
 
 function T([string]$Key) { return $I18N[$script:lang][$Key] }
+
+# Writes gui.json: the launcher's own choices, in the language $Lang.
+function Save-GuiState([string]$Lang) {
+    @{
+        console       = (Get-ComboValue $cConsole)
+        intro         = [bool]$chkIntro.IsChecked
+        diag          = [bool]$chkDiag.IsChecked
+        lang          = $Lang
+        libs_declined = @($script:libsDeclined)
+    } | ConvertTo-Json | Set-Content -LiteralPath $state -Encoding UTF8
+}
 
 function Get-SettingsPath {
     $d = Join-Path $here 'data'
@@ -453,6 +488,13 @@ $settingsPath  = Get-SettingsPath
 $settingsItems = Parse-SettingsIni $settingsPath
 $settingsByKey = @{}
 foreach ($it in $settingsItems) { $settingsByKey[$it.Key] = $it }
+# The upscaler's modes: a settings.ini written by an older build lists fewer in its comment (no DLAA, no
+# Ultra Quality) until the game has run once; the program takes them all.
+if ($settingsByKey.ContainsKey('upscaler_mode')) {
+    $modes = 'default', 'dlaa', 'ultra quality', 'quality', 'balanced', 'performance', 'ultra performance'
+    $have = @($settingsByKey['upscaler_mode'].Values)
+    $settingsByKey['upscaler_mode'].Values = @($modes | Where-Object { $_ -in $have -or $_ -in 'dlaa', 'ultra quality' }) + @($have | Where-Object { $_ -notin $modes })
+}
 
 $ruLabels = @{
     upscaler = 'Апскейлер (DLSS / FSR)'; upscaler_mode = 'Режим апскейлера'; upscaler_sharpening = 'Резкость апскейлера'
@@ -838,12 +880,7 @@ $cmbLang.Add_SelectionChanged({
     if ($newLang -eq $script:lang) { return }
     # Persist chosen language and relaunch cleanly in the selected language.
     try {
-        @{
-            console = (Get-ComboValue $cConsole)
-            intro   = [bool]$chkIntro.IsChecked
-            diag    = [bool]$chkDiag.IsChecked
-            lang    = $newLang
-        } | ConvertTo-Json | Set-Content -LiteralPath $state -Encoding UTF8
+        Save-GuiState $newLang
     } catch { }
     Start-Process powershell.exe -WindowStyle Hidden -ArgumentList @(
         '-STA', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`""
@@ -999,7 +1036,7 @@ $btnBrowse.Add_Click({
 [void]$cardGame.Body.Children.Add($gDir)
 
 $cConsole = (Add-RowCombo $cardGame.Body (T 'lbl_console') (T 'hint_console') (T 'opt_console') @('s', 'x') $saved.console).Combo
-$cRes     = (Add-RowCombo $cardGame.Body (T 'lbl_res') (T 'hint_res') (T 'opt_res') @('default', '3840x2160', '2560x1440', '1920x1080', '1664x936', '1280x720') $opt['resolution']).Combo
+$cRes     = (Add-RowCombo $cardGame.Body (T 'lbl_res') (T 'hint_res') (T 'opt_res') @('default', '3840x2160', '2560x1440', '1920x1080', '1664x936', '1280x720', '2560x1600', '1920x1200', '3440x1440') $opt['resolution']).Combo
 $cRate    = (Add-RowCombo $cardGame.Body (T 'lbl_rate') (T 'hint_rate') (T 'opt_rate') @('30', '40', '60') $opt['frame_rate']).Combo
 $cLic     = (Add-RowCombo $cardGame.Body (T 'lbl_lic') (T 'hint_lic') (T 'opt_lic') @('all', 'ultimate', 'vcp', 'none') $opt['licenses']).Combo
 
@@ -1067,9 +1104,15 @@ $chkCcd = New-Object System.Windows.Controls.CheckBox
 $chkCcd.Content = T 'chk_ccd'; $chkCcd.IsChecked = ($opt['ccd'] -eq 'on')
 [void]$cardFlags.Body.Children.Add($chkCcd)
 
+$chkRtOff = New-Object System.Windows.Controls.CheckBox
+$chkRtOff.Content = T 'chk_rt_off'; $chkRtOff.IsChecked = ($opt['ray_tracing'] -eq 'off')
+[void]$cardFlags.Body.Children.Add($chkRtOff)
+
 $chkDsTriggers = New-Object System.Windows.Controls.CheckBox
 $chkDsTriggers.Content = T 'chk_ds_triggers'; $chkDsTriggers.IsChecked = ($opt['ds_triggers'] -ne 'off')
 [void]$cardFlags.Body.Children.Add($chkDsTriggers)
+
+$cPrompts = (Add-RowCombo $cardFlags.Body (T 'lbl_prompts') (T 'hint_prompts') (T 'opt_prompts') @('auto', 'xbox', 'playstation', 'keys') $opt['prompts']).Combo
 
 $chkPerf = New-Object System.Windows.Controls.CheckBox
 $chkPerf.Content = T 'chk_perf'; $chkPerf.IsChecked = ($opt['perf_overlay'] -eq 'on')
@@ -1831,12 +1874,37 @@ $cardLibs = New-Card (T 'card_libs_t') (T 'card_libs_s')
 $libStatusList = New-Object System.Windows.Controls.StackPanel
 [void]$cardLibs.Body.Children.Add($libStatusList)
 
+# A download of libraries running now: its process and the sets it fetches (get-libraries.ps1).
+$script:libJob = $null
+# The badge of each set being downloaded, for the timer to write the megabytes fetched into.
+$script:libProgress = @{}
+
+# The megabytes of a set's download so far (its .part files).
+function Get-LibraryPartMb([string]$Name) {
+    $dir = Join-Path $bin $Name
+    $sum = 0L
+    if (Test-Path -LiteralPath $dir) {
+        Get-ChildItem -LiteralPath $dir -Filter '*.part' -File -ErrorAction SilentlyContinue | ForEach-Object { $sum += $_.Length }
+    }
+    [int][Math]::Round($sum / 1MB)
+}
+
 function Refresh-LibraryStatus {
     $libStatusList.Children.Clear()
+    $script:libProgress = @{}
+    $job = $script:libJob
     foreach ($s in Get-LibrarySets) {
         $missing = @(Get-MissingFiles $bin $s)
         $row = New-Object System.Windows.Controls.DockPanel
         $row.Margin = New-Object System.Windows.Thickness(0, 0, 0, 8)
+        if ($missing.Count -and -not $job) {
+            $get = New-Object System.Windows.Controls.Button
+            $get.Content = T 'lib_get'; $get.Tag = $s.name; $get.ToolTip = "$($s.from) ($($s.size))"
+            $get.VerticalAlignment = 'Center'; $get.Margin = New-Object System.Windows.Thickness(8, 0, 0, 0)
+            [System.Windows.Controls.DockPanel]::SetDock($get, 'Right')
+            $get.Add_Click({ param($sender, $e) Start-LibraryDownload @([string]$sender.Tag) })
+            [void]$row.Children.Add($get)
+        }
         $badge = New-Object System.Windows.Controls.Border
         $badge.CornerRadius = New-Object System.Windows.CornerRadius(4)
         $badge.Padding = New-Object System.Windows.Thickness(8, 2, 8, 2)
@@ -1851,7 +1919,12 @@ function Refresh-LibraryStatus {
         } else {
             $badge.Background = New-Object System.Windows.Media.SolidColorBrush([System.Windows.Media.Color]::FromRgb(56, 40, 18))
             $bt.Foreground = $win.FindResource('Warn')
-            $bt.Text = [string]::Format((T 'lib_missing'), $missing.Count)
+            if ($job -and $s.name -in $job.Names) {
+                $bt.Text = [string]::Format((T 'lib_downloading'), (Get-LibraryPartMb $s.name))
+                $script:libProgress[$s.name] = $bt
+            } else {
+                $bt.Text = [string]::Format((T 'lib_missing'), $missing.Count)
+            }
         }
         $badge.Child = $bt; [void]$row.Children.Add($badge)
 
@@ -1863,15 +1936,91 @@ function Refresh-LibraryStatus {
         [void]$libStatusList.Children.Add($row)
     }
 }
+
+# While a download runs: the megabytes fetched, then what came of it.
+$script:libTimer = New-Object System.Windows.Threading.DispatcherTimer
+$script:libTimer.Interval = [TimeSpan]::FromMilliseconds(700)
+$script:libTimer.Add_Tick({
+    $job = $script:libJob
+    if (-not $job) { $script:libTimer.Stop(); return }
+    if (-not $job.Proc.HasExited) {
+        foreach ($name in @($script:libProgress.Keys)) {
+            $script:libProgress[$name].Text = [string]::Format((T 'lib_downloading'), (Get-LibraryPartMb $name))
+        }
+        return
+    }
+    $script:libTimer.Stop()
+    $code = $job.Proc.ExitCode
+    $script:libJob = $null
+    Refresh-LibraryStatus
+    if ($code -eq 0) {
+        $lblStatus.Text = T 'lib_done'
+    } else {
+        $why = ''
+        $log = Join-Path $here 'logs\libraries.log'
+        if (Test-Path -LiteralPath $log) {
+            $why = (@(Get-Content -LiteralPath $log -Encoding UTF8 | Where-Object { $_ -match '^FAILED ' }) -join "`n")
+        }
+        if (-not $why) { $why = "exit code $code (logs\libraries.log)" }
+        [System.Windows.MessageBox]::Show([string]::Format((T 'lib_failed'), $why), 'larp', 'OK', 'Warning') | Out-Null
+    }
+})
+
+# Downloads the sets named, hidden, one after another; the page shows how far it is.
+function Start-LibraryDownload([string[]]$Names) {
+    if ($script:libJob -or -not $Names.Count) { return }
+    $ps1 = Join-Path $bin 'get-libraries.ps1'
+    $a = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$ps1`"", '-Names', ($Names -join ','))
+    $p = Start-Process powershell.exe -ArgumentList $a -WorkingDirectory $here -WindowStyle Hidden -PassThru
+    $script:libJob = @{ Proc = $p; Names = @($Names) }
+    Refresh-LibraryStatus
+    $script:libTimer.Start()
+}
+
+# The sets with a file missing that this machine's card can use and the user has not said no to.
+function Get-WantedLibraries {
+    $gpu = Detect-GpuInfo
+    @(Get-LibrarySets | Where-Object {
+        $set = $_
+        if (-not @(Get-MissingFiles $bin $set).Count -or $set.name -in $script:libsDeclined) { return $false }
+        switch ($set.name) {
+            'dlss'       { $gpu.Vendor -eq 'nvidia' -and $gpu.NvGen -ge 2 }
+            'streamline' { $gpu.Vendor -eq 'nvidia' -and $gpu.NvGen -ge 4 }
+            default      { $true }
+        }
+    })
+}
+
+# Once the window is up: what is missing and of use here is offered, once for each set.
+$script:libsOffered = $false
+$win.Add_ContentRendered({
+    if ($script:libsOffered) { return }
+    $script:libsOffered = $true
+    try {
+        $want = @(Get-WantedLibraries)
+        if (-not $want.Count) { return }
+        $list = ($want | ForEach-Object { "  - $($_.what) ($($_.size))" }) -join "`n"
+        $ans = [System.Windows.MessageBox]::Show([string]::Format((T 'lib_offer'), $list), 'larp', 'YesNo', 'Question')
+        if ($ans -eq 'Yes') {
+            Start-LibraryDownload @($want | ForEach-Object { $_.name })
+        } else {
+            $script:libsDeclined = @($script:libsDeclined + @($want | ForEach-Object { $_.name }) | Select-Object -Unique)
+            Save-GuiState $script:lang
+        }
+    } catch { }
+})
 Refresh-LibraryStatus
 
-$btnConfig = New-Object System.Windows.Controls.Button
-$btnConfig.Content = T 'btn_configure'; $btnConfig.HorizontalAlignment = 'Left'; $btnConfig.Margin = New-Object System.Windows.Thickness(0, 4, 0, 0)
-$btnConfig.Add_Click({
-    $cmd = Join-Path $here 'configure.cmd'
-    if (Test-Path -LiteralPath $cmd) { Start-Process cmd.exe -ArgumentList "/c `"$cmd`"" -WorkingDirectory $here }
-})
-[void]$cardLibs.Body.Children.Add($btnConfig)
+# The console setup of before, where the package has it.
+if (Test-Path -LiteralPath (Join-Path $here 'configure.cmd')) {
+    $btnConfig = New-Object System.Windows.Controls.Button
+    $btnConfig.Content = T 'btn_configure'; $btnConfig.HorizontalAlignment = 'Left'; $btnConfig.Margin = New-Object System.Windows.Thickness(0, 4, 0, 0)
+    $btnConfig.Add_Click({
+        $cmd = Join-Path $here 'configure.cmd'
+        if (Test-Path -LiteralPath $cmd) { Start-Process cmd.exe -ArgumentList "/c `"$cmd`"" -WorkingDirectory $here }
+    })
+    [void]$cardLibs.Body.Children.Add($btnConfig)
+}
 
 Add-NvFixCard $panelTools
 
@@ -2213,8 +2362,10 @@ function Save-All {
     Set-Option $ini 'frame_tweaks'    $(if ($chkFrameTweaks.IsChecked) { 'on' } else { 'off' })
     Set-Option $ini 'inplace'         $(if ($chkInplace.IsChecked) { 'on' } else { 'off' })
     Set-Option $ini 'ccd'             $(if ($chkCcd.IsChecked) { 'on' } else { 'off' })
+    Set-Option $ini 'ray_tracing'     $(if ($chkRtOff.IsChecked) { 'off' } else { 'on' })
     # test / presets stay as options.ini has them while the box is ticked.
     Set-Option $ini 'ds_triggers'     $(if (-not $chkDsTriggers.IsChecked) { 'off' } elseif ($opt['ds_triggers'] -ne 'off') { $opt['ds_triggers'] } else { 'on' })
+    Set-Option $ini 'prompts'         (Get-ComboValue $cPrompts)
     Set-Option $ini 'mnk'             $(if ($chkMnk.IsChecked) { 'on' } else { 'off' })
     Set-Option $ini 'licenses'        (Get-ComboValue $cLic)
     if ($cDlssPreset) { Set-Option $ini 'dlss_preset' (Get-ComboValue $cDlssPreset) }
@@ -2227,12 +2378,7 @@ function Save-All {
         Save-SettingsMap $settingsPath $script:settingValues
     }
 
-    @{
-        console = (Get-ComboValue $cConsole)
-        intro   = [bool]$chkIntro.IsChecked
-        diag    = [bool]$chkDiag.IsChecked
-        lang    = $script:lang
-    } | ConvertTo-Json | Set-Content -LiteralPath $state -Encoding UTF8
+    Save-GuiState $script:lang
 
     $null = Read-Options $ini
     return $true

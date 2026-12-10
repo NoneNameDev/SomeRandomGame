@@ -27,7 +27,7 @@ mod menu;
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
 use larp_game::hooks::SettingsManager;
 use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
@@ -122,6 +122,24 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 /// A change waits for the manager's update: the one thing the update's
 /// hook reads while none does.
 static QUEUED: AtomicBool = AtomicBool::new(false);
+/// The title's settings manager update's condition was hooked: a change
+/// made while the title runs takes effect at once, and [`asking`] runs
+/// every frame (the LOD scale's hold rides on it).
+static LIVE: AtomicBool = AtomicBool::new(false);
+/// The option whose value the world LOD scale's hold keeps
+/// ([`lod_scale_once`]).
+const LOD_KEY: &str = "lod_scale";
+/// The world LOD scale the `lod_scale` option asked for, as f32 bits (`0` =
+/// nothing asked, the option at default): the title's LOD start-up stores
+/// 1.0 over it and a subsystem init 0.0, and its per-frame consumer divides
+/// by it, so [`lod_scale_once`] puts the asked value back.
+static LOD_WANT: AtomicU32 = AtomicU32::new(0);
+/// Where the title keeps that scale in the image (the table's global; `0`
+/// until `apps/larp` `hooks.rs` `lod_scale` installed it, and while
+/// `LARP_LOD_HOLD=0`).
+static LOD_SCALE_AT: AtomicUsize = AtomicUsize::new(0);
+/// Corrections said so far, to the log's sixteen lines a run.
+static LOD_SAID: AtomicU8 = AtomicU8::new(0);
 
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
@@ -416,6 +434,57 @@ pub fn output_size() -> Option<(u32, u32)> {
     o.env.as_ref().map(|(_, v)| size_of(*v))
 }
 
+/// The output sizes the title lists among its display modes this run, the
+/// SDR mode's place last (`larp_game::hooks::DisplayModes`): as it ships,
+/// or with an output it does not list in the SDR mode's place. Unknown
+/// (nothing checked) for a build without the table.
+static MODES: std::sync::OnceLock<[(u32, u32); 5]> = std::sync::OnceLock::new();
+/// The output size written over the SDR mode this run, if one was.
+static ADDED: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
+
+/// The title's display modes this run: `listed`, as the image now has them,
+/// and `added`, the output written over its SDR mode if one was (`apps/larp`
+/// `hooks.rs` `display_mode`). The first call wins.
+pub fn display_modes(listed: [(u32, u32); 5], added: Option<(u32, u32)>) {
+    if MODES.set(listed).is_ok()
+        && let Some(added) = added
+    {
+        let _ = ADDED.set(added);
+    }
+}
+
+/// The listed size nearest to `w` x `h`, by the sum of the differences of
+/// the sides (the title's own pick of a mode for an output it does not
+/// list); `None` when `w` x `h` is listed.
+fn nearest_listed(listed: &[(u32, u32)], (w, h): (u32, u32)) -> Option<(u32, u32)> {
+    if listed.contains(&(w, h)) {
+        return None;
+    }
+    listed.iter().copied().min_by_key(|&(lw, lh)| lw.abs_diff(w) + lh.abs_diff(h))
+}
+
+/// The listed size to run at in place of `w` x `h` when the title does not
+/// list it this run; `None` when it does, or when its modes are not known.
+pub fn unlisted_output(w: u32, h: u32) -> Option<(u32, u32)> {
+    nearest_listed(MODES.get()?, (w, h))
+}
+
+/// Has the console's display report this run's output size where the title
+/// did not list it as it ships and it was listed for this run (the SDR mode's
+/// place, [`display_modes`]): the title then finds its output among the
+/// display's modes. Nothing otherwise (the display stays 3840x2160). Call
+/// after the output size is final (after `dlss`, which may change it) and
+/// before the title runs.
+pub fn report_display() {
+    let (Some(&added), Some(output)) = (ADDED.get(), output_size()) else {
+        return;
+    };
+    if added == output {
+        larp_gpu::dxgi::report_display_size(output.0, output.1);
+        println!("resolution     the console's display reports {}x{}, the output this run", output.0, output.1);
+    }
+}
+
 /// Makes this run's output size `width` x `height`, whatever the environment
 /// asked, before the title's first settings apply (the title makes its back
 /// buffers at that size; [`on_output`] sizes what must be sized from it
@@ -437,6 +506,7 @@ pub fn force_output_size(width: u32, height: u32) -> Option<String> {
 /// The title's settings manager is hooked: its apply always, its update's
 /// condition if `live` (else every change waits for the next start).
 pub fn hooked(manager: &'static SettingsManager, live: bool) {
+    LIVE.store(live, Ordering::Relaxed);
     if let Some(s) = state().as_mut() {
         s.manager = Some(manager);
         s.live = live;
@@ -445,6 +515,79 @@ pub fn hooked(manager: &'static SettingsManager, live: bool) {
     if live {
         let _ = count::TABLE.set(manager);
         larp_gpu::on_report(count::report);
+    }
+}
+
+/// Whether the title's update's condition is hooked: a change made while
+/// the title runs takes effect at once, and [`asking`] (with the LOD
+/// scale's hold in it) runs every frame.
+pub fn live() -> bool {
+    LIVE.load(Ordering::Relaxed)
+}
+
+/// Where the title keeps its world LOD scale, in the image
+/// (`larp_game::hooks::LodScale`): from then on [`lod_scale_once`] holds it.
+pub fn lod_scale_at(at: usize) {
+    LOD_SCALE_AT.store(at, Ordering::Relaxed);
+}
+
+/// The value the `lod_scale` option asks this run for, `None` for the
+/// title's own: as much of it as the hold needs (`0` = nothing asked).
+fn lod_want(want: Option<f64>) {
+    LOD_WANT.store(want.map_or(0, |v| (v as f32).to_bits()), Ordering::Relaxed);
+}
+
+/// One look at the title's world LOD scale and its correction: the value
+/// found before the write, when it wrote. Nothing is touched while nothing
+/// is asked for, and an equal value is not written again.
+fn lod_hold(want: u32, at: usize) -> Option<u32> {
+    if want == 0 || at == 0 {
+        return None;
+    }
+    // SAFETY: the global the table names, in the image at `at` (the caller
+    // stored the table's offset plus the base, before the title ran): a
+    // f32, read and written here as the u32 the title's own store makes it.
+    let was = unsafe { (at as *const u32).read_volatile() };
+    if was == want {
+        return None;
+    }
+    // SAFETY: as above; the same width and alignment the title stores it
+    // with.
+    unsafe { (at as *mut u32).write_volatile(want) };
+    Some(was)
+}
+
+/// Whether a correction may be said: sixteen lines a run, then silence.
+fn lod_say(said: &AtomicU8) -> bool {
+    let n = said.load(Ordering::Relaxed);
+    if n >= 16 {
+        return false;
+    }
+    said.store(n + 1, Ordering::Relaxed);
+    true
+}
+
+/// One hold of the title's world LOD scale: what the `lod_scale` option
+/// asked for is put back whenever the title has replaced it (its LOD
+/// start-up stores 1.0, a subsystem init 0.0, and the per-frame consumer
+/// divides by it, so 0.0 is worse than 1.0). Nothing at all while the option
+/// is at default.
+///
+/// Called at the entry of the settings manager update's condition, which
+/// the title asks every frame in the world, so the correction lands before
+/// the next frame; from a thread's loop when that condition is not watched
+/// (no hook of it in this build).
+pub fn lod_scale_once() {
+    let want = LOD_WANT.load(Ordering::Relaxed);
+    let Some(was) = lod_hold(want, LOD_SCALE_AT.load(Ordering::Relaxed)) else {
+        return;
+    };
+    if lod_say(&LOD_SAID) {
+        tracing::info!(
+            "settings: object detail distance put back to {} (the title had stored {})",
+            f32::from_bits(want),
+            f32::from_bits(was)
+        );
     }
 }
 
@@ -628,8 +771,15 @@ pub unsafe fn applying(block: *mut u8) {
     let Some(s) = guard.as_mut() else { return };
     let first = !s.applied;
     s.applied = true;
+    if first {
+        // SAFETY: the caller's block.
+        unsafe { keep_listed(block, &mut s.opts) };
+    }
     let mut ours = Vec::new();
     for o in &mut s.opts {
+        if o.def.key == LOD_KEY {
+            lod_want(o.written());
+        }
         // SAFETY: the caller's block.
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
             continue;
@@ -672,9 +822,56 @@ pub unsafe fn applying(block: *mut u8) {
     }
 }
 
+/// At the title's first settings apply, with no output size asked for this
+/// run: an output size the title saved that it does not list this run (one
+/// another run listed for itself, `apps/larp` `hooks.rs` `display_mode`)
+/// is replaced by the nearest listed one, at this and every later apply.
+/// The title would make its window and back buffers at that listed size
+/// while its settings, and the back buffers' budget sized from them, keep
+/// the other.
+///
+/// # Safety
+/// `block` must be the title's settings block.
+unsafe fn keep_listed(block: *const u8, opts: &mut [Opt]) {
+    let Some(o) = opts.iter_mut().find(|o| matches!(o.def.target, Target::OutputSize { .. })) else {
+        return;
+    };
+    if o.env.is_some() {
+        return;
+    }
+    // SAFETY: the caller's block.
+    let Some(saved) = (unsafe { get(block, o.def.target) }) else {
+        return;
+    };
+    let (w, h) = size_of(saved);
+    if w == 0 || h == 0 {
+        return;
+    }
+    let Some((lw, lh)) = unlisted_output(w, h) else {
+        return;
+    };
+    o.env = Some((format!("{lw}x{lh}"), size(lw, lh)));
+    println!(
+        "resolution     the title's saved output size {w}x{h} is not among its display modes this run: {lw}x{lh} in its \
+         place (LARP_RESOLUTION={w}x{h} lists it)"
+    );
+}
+
 /// The output size this run's first settings apply made current: the size
 /// the title makes its targets at, once (`(0, 0)` before it).
 static RUN_OUTPUT: std::sync::Mutex<(u32, u32)> = std::sync::Mutex::new((0, 0));
+
+/// Where the title's interface lies in the picture, as (x0, y0, x1, y1)
+/// parts of it: all of it, except for an output of another shape than its
+/// 16:9 interface plane (16:10, 21:9), which the presentation draws centred
+/// at its own shape (`larp_gpu::plane_place`). For the menus' mouse, whose
+/// position the title reads as a part of its interface.
+pub fn ui_rect() -> [f32; 4] {
+    match *RUN_OUTPUT.lock().unwrap_or_else(|e| e.into_inner()) {
+        (0, _) | (_, 0) | (3840, 2160) => [0.0, 0.0, 1.0, 1.0],
+        (w, h) => larp_gpu::plane_place([3840, 2160], [w as f32, h as f32]),
+    }
+}
 
 /// Called once with the run's output size at the first settings apply,
 /// before the title makes its back buffers ([`on_output`]).
@@ -764,10 +961,16 @@ pub unsafe fn updating(manager: usize) {
 /// the update commits the change in the same frame. A change of the
 /// restart list needs no update (`larp_game::settings::When::Reset`).
 ///
+/// The frame's ask is also where the world LOD scale is held
+/// ([`lod_scale_once`]): before any return, so a frame that hands nothing
+/// over still corrects the scale the title's LOD start-up or its
+/// subsystem init has replaced.
+///
 /// # Safety
 /// `manager` must be the title's settings manager, at the entry of its
 /// update's condition.
 pub unsafe fn asking(manager: usize) {
+    lod_scale_once();
     #[cfg(feature = "diagnostics")]
     count::asked();
     if !QUEUED.load(Ordering::Acquire) {
@@ -844,4 +1047,77 @@ fn thread() -> String {
     // SAFETY: a plain query.
     let id = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
     format!("thread {id}")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    use larp_game::settings::{Kind, SETTINGS, Target};
+
+    use super::{LOD_KEY, lod_hold, lod_say, nearest_listed};
+
+    /// The hold writes only when the title's value differs from what was
+    /// asked for: a correction says its line once, an equal value and a run
+    /// with nothing asked for are silent, and the log stops at sixteen.
+    #[test]
+    fn the_lod_hold_corrects_only_a_differing_value_and_says_it_sixteen_times() {
+        let mut cell = 1.0f32.to_bits();
+        let at = std::ptr::addr_of_mut!(cell) as usize;
+        // SAFETY: the local above, alive for the test.
+        let read = || unsafe { (at as *const u32).read_volatile() };
+        // The title's LOD start-up stored 1.0: the asked 2.0 goes back, once.
+        assert_eq!(lod_hold(2.0f32.to_bits(), at), Some(1.0f32.to_bits()));
+        assert_eq!(f32::from_bits(read()), 2.0);
+        // Already the asked value: nothing written, nothing said.
+        assert_eq!(lod_hold(2.0f32.to_bits(), at), None);
+        // Nothing asked for (the option at default): the title's own value stays.
+        assert_eq!(lod_hold(0, at), None);
+        assert_eq!(f32::from_bits(read()), 2.0);
+        // No global installed yet (another build, or LARP_LOD_HOLD=0): nothing.
+        assert_eq!(lod_hold(2.0f32.to_bits(), 0), None);
+        let said = AtomicU8::new(0);
+        for i in 0..16 {
+            assert!(lod_say(&said), "line {i}");
+        }
+        assert_eq!(said.load(Ordering::Relaxed), 16);
+        assert!(!lod_say(&said), "sixteen lines a run");
+        assert_eq!(said.load(Ordering::Relaxed), 16);
+    }
+
+    /// The hold follows the option the title's world LOD scale is read
+    /// from: its key names the block's f32 at +0x524.
+    #[test]
+    fn the_lod_key_is_the_object_detail_distance_field() {
+        let s = SETTINGS.iter().find(|s| s.key == LOD_KEY).expect("the option");
+        assert_eq!(s.target, Target::Field { at: 0x524, kind: Kind::F32 });
+    }
+
+    /// An output the title does not list runs at the nearest listed size;
+    /// a listed one is left alone, and once listed for the run so is it.
+    #[test]
+    fn an_unlisted_output_runs_at_the_nearest_listed_size() {
+        let stock = [(1280, 720), (1664, 936), (1920, 1080), (2560, 1440), (3840, 2160)];
+        for size in stock {
+            assert_eq!(nearest_listed(&stock, size), None);
+        }
+        assert_eq!(nearest_listed(&stock, (2560, 1600)), Some((2560, 1440)));
+        assert_eq!(nearest_listed(&stock, (1920, 1200)), Some((1920, 1080)));
+        assert_eq!(nearest_listed(&stock, (3440, 1440)), Some((2560, 1440)));
+        let mut listed = stock;
+        listed[4] = (2560, 1600);
+        assert_eq!(nearest_listed(&listed, (2560, 1600)), None);
+        // 4K is no longer listed in that run.
+        assert_eq!(nearest_listed(&listed, (3840, 2160)), Some((2560, 1600)));
+    }
+
+    /// Every size the launcher offers is a choice of the option, and parses.
+    #[test]
+    fn the_resolution_takes_the_sizes_the_title_does_not_list() {
+        let res = SETTINGS.iter().find(|s| matches!(s.target, Target::OutputSize { .. })).expect("the option");
+        for text in ["2560x1600", "1920x1200", "3440x1440", "2560x1440"] {
+            let i = super::parse(res, text).flatten().expect(text);
+            assert_eq!(res.choices[i].text, text);
+        }
+    }
 }

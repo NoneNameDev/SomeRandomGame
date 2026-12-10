@@ -1082,6 +1082,11 @@ pub fn landed(into: Destination, ok: bool) {
         Work::Change { id, shape, hosted, new, cpu, image, origin } => {
             let image = shifted_image(image);
             let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check());
+            // The texture its upload goes into, made here if none needed
+            // it before (`LARP_MIPS_PRECREATE`), with no lock held.
+            if d.upload.is_some() && precreate() {
+                let _ = hosted.texture(crate::texevents::Maker::Thread);
+            }
             (id, d, shape, new, origin)
         }
     };
@@ -1739,6 +1744,39 @@ fn kept_most() -> Option<u64> {
     })
 }
 
+/// `LARP_MIPS_PRECREATE` (off unless `1`): the host texture of a mip handle
+/// or a loaded handle is made on the thread that detiled the read into its
+/// upload ([`landed`]: a storage worker; [`hand_out_loaded`]: the thread
+/// that places the texture), right after the detiling and with no lock
+/// held, where none needed it before. The drain that sends the upload
+/// (`Host::mips_send`, on the submit thread) then finds it made; it made it
+/// itself before, placing a texture in a heap, and now and then making the
+/// heap, between a frame's lists. The texture is made by the same call
+/// either way (`crate::texevents::Hosted::texture`), so the card's budget
+/// has the same word on its heap (`crate::texheap`,
+/// `crate::cardmem::may_grow`). A read whose handle is released before its
+/// upload is queued has a texture made that the drain would not have made:
+/// it goes with the read's last reference. Off by default: the making
+/// then runs on the storage workers, whose throughput it must be measured
+/// against first (the `dstorage:` line's `most_running` and `ms_each`).
+/// Unset or not `1`: the drain makes it, as it was.
+fn precreate() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = precreate_asked(std::env::var_os("LARP_MIPS_PRECREATE").as_deref());
+        tracing::info!(
+            on,
+            "mip handles: a streamed texture is made where its read is detiled, not at the submission that sends its upload (LARP_MIPS_PRECREATE=1; off by default)"
+        );
+        on
+    })
+}
+
+/// [`precreate`] by the variable's value: on where it is `1`.
+fn precreate_asked(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| v == "1")
+}
+
 /// The bytes of the kept textures (`crate::hostmem`'s line), under the
 /// handles' lock.
 pub(crate) fn kept_bytes() -> u64 {
@@ -1902,6 +1940,10 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             let bytes = unsafe { std::slice::from_raw_parts(l.memory as *const u8, l.size as usize) };
             let mips = shape.layout().desc.mips;
             let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, LOADED_BYTES, false);
+            // As at a mip handle's read ([`landed`], `LARP_MIPS_PRECREATE`).
+            if d.upload.is_some() && precreate() {
+                let _ = hosted.texture(crate::texevents::Maker::Thread);
+            }
             let layout = shape.layout();
             let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
             let missing = (mips * slices) as usize - d.done.len().min((mips * slices) as usize);
@@ -2713,5 +2755,20 @@ pub(crate) fn line(frames: f64) {
         let all: Vec<String> =
             wrong.iter().zip(PREMISE_NAMES).filter(|(n, _)| **n > 0).map(|(n, name)| format!("{name} {n}")).collect();
         tracing::warn!("mip handles: premises found wrong since the start (each said once): {}", all.join("; "));
+    }
+}
+
+#[cfg(test)]
+mod precreate_tests {
+    use super::precreate_asked;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn precreate_is_off_unless_the_variable_is_1() {
+        assert!(!precreate_asked(None));
+        assert!(precreate_asked(Some(OsStr::new("1"))));
+        assert!(!precreate_asked(Some(OsStr::new(""))));
+        assert!(!precreate_asked(Some(OsStr::new("true"))));
+        assert!(!precreate_asked(Some(OsStr::new("0"))));
     }
 }

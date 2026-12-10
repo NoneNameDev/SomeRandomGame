@@ -215,14 +215,33 @@ fn offered_by(generator: Generator) -> Result<u32, String> {
     found(generator).unwrap_or_else(|| Err(NO_UPSCALER.to_owned()))
 }
 
+/// Skodar was asked for at the start and Streamline did not load (no
+/// `sl.interposer.dll`): it generates nothing in this run, whatever is asked.
+fn skodar_absent() -> bool {
+    SKODAR_AT_START.get() == Some(&true) && !crate::skodar::loaded()
+}
+
 /// The generator [`ask_generator`] named; unless it named one, DLSS where it
-/// can generate, else FSR where it can.
+/// can generate, else FSR where it can, else the built-in one. Skodar named
+/// where it is absent ([`skodar_absent`]) is as none named: a setting left on
+/// it does not turn frame generation off.
 fn chosen() -> Generator {
     match ASKED_GENERATOR.load(Relaxed) {
         1 => Generator::Dlss,
         2 => Generator::Fsr,
         3 => Generator::Mfg,
-        4 | 5 => Generator::Skodar,
+        4 | 5 if !skodar_absent() => Generator::Skodar,
+        4 | 5 if can(Generator::Fsr) || can(Generator::Mfg) => {
+            let other = if can(Generator::Fsr) { Generator::Fsr } else { Generator::Mfg };
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(
+                    "frame generation: Skodar is the generator in the settings but Streamline is not there; another \
+                     generates in its place for this run (frame_generator in the settings names one)"
+                );
+            });
+            other
+        }
         _ if !can(Generator::Dlss) && can(Generator::Fsr) => Generator::Fsr,
         _ if !can(Generator::Dlss) && can(Generator::Mfg) => Generator::Mfg,
         _ => Generator::Dlss,

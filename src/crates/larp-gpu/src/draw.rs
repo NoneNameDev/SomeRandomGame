@@ -229,12 +229,43 @@ fn quad_report(frames: f64) {
     );
 }
 
+/// Diagnostics: the title's fixed-function set calls ([`HostFixed`]) not
+/// sent because the host list had them already, by what they set.
+#[derive(Clone, Copy)]
+enum Fixed {
+    Topology,
+    Viewports,
+    Scissors,
+    Blend,
+    Stencil,
+    DepthBounds,
+}
+
+#[cfg(feature = "diagnostics")]
+static FIXED: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// The line of the fixed-function set calls left out (diagnostics), per frame.
+#[cfg(feature = "diagnostics")]
+fn fixed_report(frames: f64) {
+    let [topology, viewports, scissors, blend, stencil, bounds] =
+        [Fixed::Topology, Fixed::Viewports, Fixed::Scissors, Fixed::Blend, Fixed::Stencil, Fixed::DepthBounds]
+            .map(|n| FIXED[n as usize].swap(0, Ordering::Relaxed) as f64 / frames);
+    if topology + viewports + scissors + blend + stencil + bounds > 0.0 {
+        tracing::debug!(
+            "  fixed-function set calls not sent (the host list had them), per frame: {viewports:.1} viewports, \
+             {scissors:.1} scissors, {blend:.1} blend factor, {stencil:.1} stencil reference, {bounds:.1} depth \
+             bounds, {topology:.1} topology"
+        );
+    }
+}
+
 /// The indirect lines (diagnostics): root views inside list blocks, per
 /// frame.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn window_report(frames: f64) {
     split_report(frames);
     quad_report(frames);
+    fixed_report(frames);
     let views = UPLOAD_VIEWS[0].swap(0, Ordering::Relaxed);
     let bytes = UPLOAD_VIEWS[1].swap(0, Ordering::Relaxed);
     if views > 0 {
@@ -439,16 +470,21 @@ pub(crate) struct State {
     /// again still notes its use of each ([`crate::shadow::Shadow::used_by`]).
     input_copies: Vec<(bool, std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
     /// The fixed-function state the host list has from our sends
-    /// (`LARP_HOST_DEDUPE`, [`HostFixed`]).
+    /// (`LARP_STATE_DEDUPE`, `LARP_HOST_DEDUPE`, [`HostFixed`]).
     fixed: HostFixed,
 }
 
 /// From bandaid (dsvk/bandaid, GPL-3.0; `LARP_HOST_DEDUPE=1`): the
 /// fixed-function state the host list ([`HostList::id`]) has from the
-/// translation's sends, so a set call the list has already is not sent again.
-/// Nothing is known at another list, after [`HostFixed::forget`] (a new host
-/// list after a cut, a pass of the layer's or foreign code that set its own
-/// state: `State::set_again`) and at the state's clear.
+/// translation's sends, so a set call the list has already (bit for bit) is
+/// not sent again. Viewports, scissors, the blend factor, the stencil
+/// reference and the depth bounds are left out by default
+/// (`LARP_STATE_DEDUPE`, [`HostFixed::state_on`]); the topology only with
+/// `LARP_HOST_DEDUPE=1`. Nothing is known at another list (a new host list
+/// after a cut, a host list reset: [`HostList::id`] changes), after
+/// [`HostFixed::forget`] (`State::set_again`: a cut, a pass of the layer's
+/// or foreign code that set its own state, NGX, FSR, the sharpen pass, the
+/// depth-plane pass) and at the state's clear (the title's list reset).
 #[derive(Default)]
 struct HostFixed {
     list: u64,
@@ -461,8 +497,9 @@ struct HostFixed {
 }
 
 impl HostFixed {
-    /// Whether set calls the host list has already are left out
-    /// (`LARP_HOST_DEDUPE=1`), read once.
+    /// Whether topology set calls the host list has already are left out
+    /// (`LARP_HOST_DEDUPE=1`), read once; with `LARP_STATE_DEDUPE=0`, the
+    /// rest of the fixed-function state's too, as before it.
     fn on() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| {
@@ -474,6 +511,28 @@ impl HostFixed {
                 );
             }
             on
+        })
+    }
+
+    /// Whether viewport, scissor, blend factor, stencil reference and depth
+    /// bounds set calls the host list has already are left out, read once:
+    /// by default; `LARP_STATE_DEDUPE=0`: only as `LARP_HOST_DEDUPE=1` had
+    /// them before ([`HostFixed::on`]).
+    fn state_on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            if std::env::var("LARP_STATE_DEDUPE").is_ok_and(|v| v.trim() == "0") {
+                tracing::info!(
+                    "host lists: viewports, scissors, blend factor, stencil reference and depth bounds are sent on \
+                     every set call the title makes, unless LARP_HOST_DEDUPE=1 (LARP_STATE_DEDUPE=0)"
+                );
+                return Self::on();
+            }
+            tracing::info!(
+                "host lists: viewports, scissors, blend factor, stencil reference and depth bounds are sent only when \
+                 the host list has other ones (LARP_STATE_DEDUPE; =0 sends them on every set call)"
+            );
+            true
         })
     }
 
@@ -492,15 +551,21 @@ impl HostFixed {
         self
     }
 
-    /// Whether to send: always with dedupe off; else when the list has another.
+    /// Whether to send: always with dedupe off (`on`); else when the list
+    /// has another. Diagnostics: a set call not sent is counted under `skip`.
     #[inline]
-    fn send(same: bool) -> bool {
-        !(same && Self::on())
+    fn send(same: bool, on: fn() -> bool, _skip: Fixed) -> bool {
+        let send = !(same && on());
+        #[cfg(feature = "diagnostics")]
+        if !send {
+            FIXED[_skip as usize].fetch_add(1, Ordering::Relaxed);
+        }
+        send
     }
 
     fn topology(&mut self, list: &HostList, host: i32) {
         let f = self.at(list);
-        if Self::send(f.topology == Some(host)) {
+        if Self::send(f.topology == Some(host), Self::on, Fixed::Topology) {
             f.topology = Some(host);
             // SAFETY: an open list.
             unsafe { list.list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(host)) };
@@ -511,7 +576,7 @@ impl HostFixed {
         let bits = |v: &D3D12_VIEWPORT| [v.TopLeftX, v.TopLeftY, v.Width, v.Height, v.MinDepth, v.MaxDepth].map(f32::to_bits);
         let f = self.at(list);
         let same = f.viewports.as_ref().is_some_and(|had| had.len() == v.len() && had.iter().zip(v).all(|(h, v)| *h == bits(v)));
-        if Self::send(same) {
+        if Self::send(same, Self::state_on, Fixed::Viewports) {
             let had = f.viewports.get_or_insert_with(Vec::new);
             had.clear();
             had.extend(v.iter().map(bits));
@@ -523,7 +588,7 @@ impl HostFixed {
         let words = |r: &RECT| [r.left, r.top, r.right, r.bottom];
         let f = self.at(list);
         let same = f.scissors.as_ref().is_some_and(|had| had.len() == r.len() && had.iter().zip(r).all(|(h, r)| *h == words(r)));
-        if Self::send(same) {
+        if Self::send(same, Self::state_on, Fixed::Scissors) {
             let had = f.scissors.get_or_insert_with(Vec::new);
             had.clear();
             had.extend(r.iter().map(words));
@@ -534,7 +599,7 @@ impl HostFixed {
     fn blend(&mut self, list: &HostList, factor: Option<&[f32; 4]>) {
         let bits = factor.map(|f| f.map(f32::to_bits));
         let f = self.at(list);
-        if Self::send(f.blend == Some(bits)) {
+        if Self::send(f.blend == Some(bits), Self::state_on, Fixed::Blend) {
             f.blend = Some(bits);
             blend_factor(list, factor);
         }
@@ -542,7 +607,7 @@ impl HostFixed {
 
     fn stencil(&mut self, list: &HostList, reference: u32) {
         let f = self.at(list);
-        if Self::send(f.stencil == Some(reference)) {
+        if Self::send(f.stencil == Some(reference), Self::state_on, Fixed::Stencil) {
             f.stencil = Some(reference);
             stencil_ref(list, reference);
         }
@@ -551,7 +616,7 @@ impl HostFixed {
     fn depth_bounds(&mut self, list: &HostList, min: f32, max: f32) {
         let bits = [min.to_bits(), max.to_bits()];
         let f = self.at(list);
-        if Self::send(f.depth_bounds == Some(bits)) {
+        if Self::send(f.depth_bounds == Some(bits), Self::state_on, Fixed::DepthBounds) {
             f.depth_bounds = Some(bits);
             depth_bounds(list, min, max);
         }
@@ -1737,6 +1802,26 @@ struct Picked {
     entry: Option<u32>,
 }
 
+/// Per host view heap, by its address: what each slot's buffer view reads,
+/// kept from pass to pass ([`Picks`]). A heap's entry goes with the heap
+/// ([`forget_heap`]): else a heap made later at its address would take its
+/// passes, slots, spans and copies.
+static HEAP_PICKS: std::sync::Mutex<Option<std::collections::HashMap<usize, Picks>>> = std::sync::Mutex::new(None);
+
+/// A title view heap's host heap goes (`crate::descriptor::Heap`'s drop):
+/// its [`HEAP_PICKS`] entry goes too.
+pub(crate) fn forget_heap(host: &crate::descriptor::host::HostHeap) {
+    forget_heap_at(std::ptr::from_ref(host) as usize);
+}
+
+/// [`forget_heap`] by the address the entry is kept by. The entry is taken
+/// out under the lock and dropped after it (a large heap's holds many
+/// copies, and every recording thread passes through the lock).
+fn forget_heap_at(host: usize) {
+    let gone = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|kept| kept.remove(&host));
+    drop(gone);
+}
+
 /// The pass's slots of one host heap, with what names the ones to look at
 /// again: a release by the entry of the view it ends, a change of host
 /// copies by the memory it is told for.
@@ -2613,6 +2698,7 @@ impl State {
             crate::gbuffer::targets_bound(&gbuffer.0, &gbuffer.1);
         }
         self.targets_key = self.targets.iter().fold(self.depth as u64, |key, &t| key.rotate_left(17) ^ t as u64) << 2 | 2;
+        crate::cardzones::note(crate::cardzones::TARGET_SETS, 1);
         // SAFETY: an open list; the views were just made.
         unsafe {
             list.list.OMSetRenderTargets(
@@ -2648,7 +2734,7 @@ impl State {
     pub(crate) fn set_viewports(&mut self, list: &HostList, viewports: &[D3D12_VIEWPORT]) {
         self.viewports.clear();
         self.viewports.extend_from_slice(viewports);
-        // Sent unless the host list has them (`LARP_HOST_DEDUPE`); the same below.
+        // Sent unless the host list has them (`LARP_STATE_DEDUPE`); the same below.
         self.fixed.viewports(list, viewports);
     }
 
@@ -2727,21 +2813,24 @@ impl State {
             // SAFETY: an open list.
             unsafe { list.list.OMSetRenderTargets(0, None, false, None) };
         }
+        // Through the note of what the host list has (forgotten above, so
+        // all of it is sent): the title's next set calls of the same are
+        // then left out (`LARP_STATE_DEDUPE`).
         if !self.viewports.is_empty() {
-            crate::draw::viewports(list, &self.viewports);
+            self.fixed.viewports(list, &self.viewports);
         }
         if !self.scissors.is_empty() {
             let rects = std::mem::take(&mut self.scissors);
             self.set_scissors(list, &rects);
         }
         if let Some(factor) = self.blend {
-            crate::draw::blend_factor(list, Some(&factor));
+            self.fixed.blend(list, Some(&factor));
         }
         if let Some(reference) = self.stencil {
-            crate::draw::stencil_ref(list, reference);
+            self.fixed.stencil(list, reference);
         }
         if let Some([min, max]) = self.depth_bounds {
-            crate::draw::depth_bounds(list, min, max);
+            self.fixed.depth_bounds(list, min, max);
         }
     }
 
@@ -2796,10 +2885,21 @@ impl State {
     ) -> u32 {
         use larp_shader::emit::{
             USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+            USER_ZERO,
         };
         // Set between the parts of a large dispatch (`group_base`).
         if kind == USER_GROUP_BASE {
             return 0;
+        }
+        // Added to the row of every other user-data read (`USER_ZERO`).
+        if kind == USER_ZERO {
+            return 0;
+        }
+        // Set by a dispatch of a program whose host group runs several
+        // console groups (`group_fuse`, `State::dispatch`). Whatever does
+        // not set it runs one console group to a host group.
+        if kind == larp_shader::emit::USER_GROUP_COUNT {
+            return larp_shader::emit::GROUP_COUNT_UNFUSED;
         }
         // The pixels of the quad the draw enables ([`State::quad_pipeline`]).
         if kind == USER_QUAD_MASK {
@@ -2904,6 +3004,13 @@ impl State {
             once!(mesh, "draw: a draw or mesh dispatch with another kind of pipeline is dropped");
             return false;
         }
+        self.prepare_with(list, p, indexed)
+    }
+
+    /// [`State::prepare_for`] from its pipeline on: `p` is the host pipeline
+    /// of the title pipeline set, not skipped, and of the kind of the draw
+    /// (a caller that looked it up itself does not have it looked up again).
+    fn prepare_with(&mut self, list: &HostList, p: &HostPipeline, indexed: bool) -> bool {
         if p.rects && self.topology != RECTANGLES {
             // Its geometry stage would turn each triangle into a rectangle.
             once!("rectangle pipeline: drawn with another topology");
@@ -3600,14 +3707,16 @@ impl State {
             return Some(gpu);
         }
         self.heap_tables[0] = asked;
+        // The list may outlive the title's heap object, which owns the
+        // table: kept for every heap the list binds, not only the one bound
+        // at its first pass below.
+        if let Some(buffer) = host.strides_buffer() {
+            list.keep(buffer);
+        }
         // One key per list, as textures have: no title resource is there.
         const ONCE: usize = crate::heapahead::ASKED;
         if !list.first_use(ONCE) {
             return Some(gpu);
-        }
-        // The list may outlive the title's heap object, which owns the table.
-        if let Some(buffer) = host.strides_buffer() {
-            list.keep(buffer);
         }
         // `crate::heapahead` (`LARP_HEAP_AHEAD_PASS=1`): the frame's pass was made ahead of the frame into a
         // list of its own, which is sent before the first list that asked here.
@@ -3644,8 +3753,7 @@ impl State {
         // copies of its memory changed (`descriptor::stage::changes_in`).
         // At a heap's first pass, and after more releases or changes than
         // their logs keep, it looks at all of them.
-        static KEPT: std::sync::Mutex<Option<std::collections::HashMap<usize, Picks>>> = std::sync::Mutex::new(None);
-        let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+        let mut kept = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
         let picks = kept
             .get_or_insert_with(Default::default)
             .entry(std::ptr::from_ref(host) as usize)
@@ -4089,8 +4197,39 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let recorded = self.record_before(list, true, || format!("dispatch {x}x{y}x{z}"));
         let prof_start = crate::shader_profile::active().then(std::time::Instant::now);
-        match group_base(p) {
-            Some((param, dword)) if x > crate::indirect::PART => {
+        // A program whose host group runs several console groups
+        // (`LARP_GROUP_FUSE`): fewer host groups in x, and the title's
+        // count for the program to stop at. (A count that is the mark of a
+        // dispatch not divided is dispatched as the title made it.)
+        let fused = group_fuse(p).filter(|_| x != larp_shader::emit::GROUP_COUNT_UNFUSED);
+        match (fused, group_base(p)) {
+            (Some((param, count, factor)), based) => {
+                // In parts where even the host's groups are more than it
+                // runs in one dimension, each with the number of its first
+                // console group, if the program takes one.
+                let parts = fused_parts(x, factor, based.is_some());
+                let based = based.filter(|_| parts.len() > 1);
+                // SAFETY: an open list with everything set; the parameter
+                // and dwords are the pipeline's.
+                unsafe {
+                    list.list.SetComputeRoot32BitConstant(param, x, count);
+                    for (first, groups) in parts {
+                        if let Some((param, dword)) = based {
+                            list.list.SetComputeRoot32BitConstant(param, first, dword);
+                        }
+                        crate::cardzones::note_work(list.list.as_raw() as usize, true);
+                        list.list.Dispatch(groups, y, z);
+                    }
+                    if let Some((param, dword)) = based {
+                        list.list.SetComputeRoot32BitConstant(param, 0, dword);
+                    }
+                    // (As every bind sets it: what sets no count runs one
+                    // console group to a host group.)
+                    list.list.SetComputeRoot32BitConstant(param, larp_shader::emit::GROUP_COUNT_UNFUSED, count);
+                }
+                self.sent.forget(true, param);
+            }
+            (None, Some((param, dword))) if x > crate::indirect::PART => {
                 // More than the host runs in one dimension: in parts.
                 // SAFETY: an open list with everything set; the parameter
                 // and dword are the pipeline's.
@@ -4098,6 +4237,7 @@ impl State {
                     let mut base = 0;
                     while base < x {
                         list.list.SetComputeRoot32BitConstant(param, base, dword);
+                        crate::cardzones::note_work(list.list.as_raw() as usize, true);
                         list.list.Dispatch((x - base).min(crate::indirect::PART), y, z);
                         base += crate::indirect::PART;
                     }
@@ -4106,7 +4246,10 @@ impl State {
                 self.sent.forget(true, param);
             }
             // SAFETY: an open list with everything set.
-            _ => unsafe { list.list.Dispatch(x, y, z) },
+            _ => {
+                crate::cardzones::note_work(list.list.as_raw() as usize, true);
+                unsafe { list.list.Dispatch(x, y, z) }
+            }
         }
         if let Some(t0) = prof_start {
             let groups = u64::from(x).saturating_mul(u64::from(y)).saturating_mul(u64::from(z));
@@ -4926,6 +5069,8 @@ impl State {
                     let prof_start = crate::shader_profile::active().then(std::time::Instant::now);
                     // SAFETY: an open list with everything set.
                     unsafe { l6.DispatchMesh(x, 1, 1) };
+                    crate::cardzones::note_mesh(x);
+                    crate::cardzones::note_work(list.list.as_raw() as usize, false);
                     if let Some(t0) = prof_start {
                         if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) {
                             crate::shader_profile::record(
@@ -6303,6 +6448,7 @@ impl State {
                 self.record_before(list, false, || format!("draw {count}x{instances} from {from} instance {first_instance}"));
             let prof_start = crate::shader_profile::active().then(std::time::Instant::now);
             // SAFETY: an open list with everything set.
+            crate::cardzones::note_work(list.list.as_raw() as usize, false);
             unsafe {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
@@ -6485,6 +6631,7 @@ impl State {
             });
             let prof_start = crate::shader_profile::active().then(std::time::Instant::now);
             // SAFETY: an open list with everything set.
+            crate::cardzones::note_work(list.list.as_raw() as usize, false);
             unsafe {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
@@ -6601,29 +6748,44 @@ impl State {
             },
             None => None,
         };
-        let Some(signature) = matches!(kind, DRAW | INDEXED | DISPATCH | MESH)
-            .then(|| host_signature(kind, stride))
-            .flatten()
-        else {
+        // (`LARP_INDIRECT_CACHED`) The signature stays where this thread
+        // keeps it and is used there; off, a reference of its own is taken
+        // for the execution, as it was.
+        let cached = indirect_cached();
+        let own_signature = if cached || !matches!(kind, DRAW | INDEXED | DISPATCH | MESH) {
+            None
+        } else {
+            host_signature(kind, stride)
+        };
+        let has_signature = if cached {
+            matches!(kind, DRAW | INDEXED | DISPATCH | MESH) && has_host_signature(kind, stride)
+        } else {
+            own_signature.is_some()
+        };
+        if !has_signature {
             why("no host signature");
             return false;
-        };
+        }
         let offset = args.offset(arguments);
         // A dispatch by a program that takes the number of its first group,
         // which may have more groups than the host runs in one dimension:
         // in parts if its program's record can pass that
         // (`crate::indirect::bounded` says no), else as the title made it.
-        let based = if kind == DISPATCH && max == 1 && count.is_none() {
-            group_base(p)
-        } else {
-            None
+        let single = kind == DISPATCH && max == 1 && count.is_none();
+        // (Diagnostics: by what bound it is executed as made.)
+        #[cfg(feature = "diagnostics")]
+        let exempt = {
+            let based = if single { group_base(p) } else { None };
+            based.and(p.stages.first()).and_then(|stage| crate::indirect::bounded(stage.shader.hash.as_str()))
         };
-        let exempt = based
-            .and(p.stages.first())
-            .and_then(|stage| crate::indirect::bounded(stage.shader.hash.as_str()));
-        let parts = based
-            .filter(|_| exempt.is_none())
-            .zip(host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
+        let split = if single { indirect_split(p) } else { None };
+        // (The parts' signature is asked for where there are parts; off, at
+        // every execution, as it was.)
+        let parts = if cached {
+            split.and_then(|s| Some((s, host_signature(DISPATCH, crate::indirect::PART_BYTES as u32)?)))
+        } else {
+            split.zip(host_signature(DISPATCH, crate::indirect::PART_BYTES as u32))
+        };
         let (bounded, at) = {
             args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
             if let Some((s, at)) = &counter {
@@ -6671,7 +6833,12 @@ impl State {
             // scratch buffer, or in the host copy itself.
             (bounded, at)
         };
+        // (`LARP_INDIRECT_CACHED`) `p` is the pipeline looked up above, not
+        // skipped and of the execution's kind: prepared with it, not looked
+        // up a second time.
         let ran = match kind {
+            DRAW | INDEXED if cached => self.prepare_with(list, p, kind == INDEXED),
+            MESH if cached => self.prepare_with(list, p, false),
             DRAW | INDEXED => self.prepare(list, kind == INDEXED),
             MESH => self.prepare_for(list, false, true),
             DISPATCH => self.bind(list, p, true),
@@ -6710,6 +6877,22 @@ impl State {
         });
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
+        crate::cardzones::note_work(list.list.as_raw() as usize, false);
+        // A program whose host group runs several console groups
+        // (`LARP_GROUP_FUSE`): the record's counts are on the card, not the
+        // host's to divide, so it is executed as the title made it, with one
+        // console group to a host group. The bind set that
+        // (`State::host_word`); said again here, for whatever else wrote
+        // the dword on this list.
+        if kind == DISPATCH
+            && let Some((param, count, _)) = group_fuse(p)
+        {
+            // SAFETY: an open list with the pipeline's root signature set
+            // (the bind above); the parameter and dword are the pipeline's.
+            unsafe {
+                list.list.SetComputeRoot32BitConstant(param, larp_shader::emit::GROUP_COUNT_UNFUSED, count);
+            }
+        }
         unsafe {
             if let Some(((param, dword), signature)) = &parts {
                 for part in 0..crate::indirect::SPLIT {
@@ -6720,14 +6903,21 @@ impl State {
                 list.list.SetComputeRoot32BitConstant(*param, 0, *dword);
                 self.sent.forget(true, *param);
             } else {
-                list.list.ExecuteIndirect(
-                    &signature,
-                    max,
-                    &bounded,
-                    at,
-                    counter.as_ref().map(|(s, _)| &s.buffer),
-                    counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
-                )
+                let execute = |signature: &ID3D12CommandSignature| {
+                    list.list.ExecuteIndirect(
+                        signature,
+                        max,
+                        &bounded,
+                        at,
+                        counter.as_ref().map(|(s, _)| &s.buffer),
+                        counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
+                    )
+                };
+                match &own_signature {
+                    Some(signature) => execute(signature),
+                    // (It is there: `has_host_signature` above, on this thread.)
+                    None => with_host_signature(kind, stride, execute).unwrap_or(()),
+                }
             }
         };
         #[cfg(feature = "diagnostics")]
@@ -6824,6 +7014,10 @@ fn split_report(frames: f64) {
 /// group (`larp_shader::emit::USER_GROUP_BASE`): the root parameter of
 /// its user data and the dword in it.
 fn group_base(p: &crate::pipeline::host::HostPipeline) -> Option<(u32, u32)> {
+    // Worked out when the pipeline was made (`LARP_INDIRECT_CACHED`).
+    if indirect_cached() {
+        return p.group_base;
+    }
     let stage = p.stages.first().filter(|_| p.compute)?;
     let (param, _) = stage.user_data?;
     let base = RootType::Other(larp_shader::emit::USER_GROUP_BASE);
@@ -6831,23 +7025,201 @@ fn group_base(p: &crate::pipeline::host::HostPipeline) -> Option<(u32, u32)> {
     Some((param, word.index))
 }
 
+/// For a compute pipeline whose program runs several console thread groups
+/// in one host group (`larp_shader::emit::group_fuse`, `LARP_GROUP_FUSE`):
+/// the root parameter of its user data, the dword in it that takes the
+/// dispatch's console groups in x (`larp_shader::emit::USER_GROUP_COUNT`),
+/// and how many console groups a host group runs. A program replaced by
+/// code of ours is never one (`crate::shader_replace::apply`).
+fn group_fuse(p: &crate::pipeline::host::HostPipeline) -> Option<(u32, u32, u32)> {
+    // Worked out when the pipeline was made (`LARP_INDIRECT_CACHED`).
+    if indirect_cached() {
+        return p.group_fuse;
+    }
+    let stage = p.stages.first().filter(|_| p.compute)?;
+    let (param, _) = stage.user_data?;
+    let (dword, factor) = stage.translated().host.group_fuse()?;
+    Some((param, dword, factor))
+}
+
+/// The host dispatches of `x` console thread groups in x by a program whose
+/// host group runs `factor` of them ([`group_fuse`]): for each, the number
+/// of its first console group and its host groups in x.
+///
+/// One dispatch of `x / factor` host groups, rounded up: host group `g`
+/// runs the console groups from `g * factor` on, and the program leaves
+/// out those at or past `x`, the count it is given. With more host groups
+/// than the host runs in one dimension (`crate::indirect::PART`), for a
+/// program that takes the number of its first group (`based`,
+/// [`group_base`]): in parts of that many host groups, each beginning at a
+/// multiple of `factor` console groups, so every console group below `x`
+/// is run once. (Parts of `PART` console groups, as a program with a host
+/// group to each console group is dispatched in, would end inside a host
+/// group, and the next part would run the rest of it again.)
+fn fused_parts(x: u32, factor: u32, based: bool) -> impl ExactSizeIterator<Item = (u32, u32)> {
+    let part = crate::indirect::PART;
+    let factor = factor.max(1);
+    let host = x.div_ceil(factor);
+    let parts = if based { host.div_ceil(part).max(1) } else { 1 };
+    (0..parts).map(move |k| {
+        let before = k * part;
+        // (`before` host groups are fewer than `host`: their console
+        // groups are fewer than `x`)
+        (before * factor, if parts == 1 { host } else { (host - before).min(part) })
+    })
+}
+
+#[cfg(test)]
+mod fuse_tests {
+    use super::fused_parts;
+    use crate::indirect::PART;
+
+    /// The console groups a dispatch in `parts` runs, as the program
+    /// numbers them: host group `g` of a part runs `factor` of them from
+    /// the part's first on, those below the count `x`.
+    fn run(x: u32, factor: u32, based: bool) -> (Vec<(u32, u32)>, Vec<u32>) {
+        let parts: Vec<(u32, u32)> = fused_parts(x, factor, based).collect();
+        let mut ran = Vec::new();
+        for &(first, groups) in &parts {
+            for g in 0..u64::from(groups) {
+                for sub in 0..u64::from(factor) {
+                    let id = g * u64::from(factor) + sub + u64::from(first);
+                    if id < u64::from(x) {
+                        ran.push(id as u32);
+                    }
+                }
+            }
+        }
+        (parts, ran)
+    }
+
+    #[test]
+    fn a_fused_dispatch_runs_the_groups_rounded_up() {
+        for factor in [2, 4] {
+            assert_eq!(run(0, factor, false).0, [(0, 0)]);
+            assert_eq!(run(1, factor, false).0, [(0, 1)]);
+            assert_eq!(run(factor, factor, true).0, [(0, 1)]);
+            assert_eq!(run(factor + 1, factor, true).0, [(0, 2)]);
+            assert_eq!(run(1000, factor, true).0, [(0, 1000 / factor)]);
+            assert_eq!(run(1001, factor, false).0, [(0, 1000 / factor + 1)]);
+            // what a dispatch with a host group to each console group runs in two parts
+            assert_eq!(run(PART + 1, factor, true).0, [(0, (PART + 1).div_ceil(factor))]);
+            // as many host groups as the host runs in one dimension
+            assert_eq!(run(PART * factor, factor, true).0, [(0, PART)]);
+        }
+    }
+
+    #[test]
+    fn every_console_group_runs_once() {
+        for factor in [2, 4] {
+            for based in [false, true] {
+                for x in [0, 1, 2, 3, 4, 5, 7, 8, 9, 63, 64, 65, 1000, 1001, PART - 1, PART, PART + 1, 2 * PART + 3] {
+                    let (_, ran) = run(x, factor, based);
+                    assert!(ran.iter().copied().eq(0..x), "{x} groups, {factor} to a host group, based {based}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn more_host_groups_than_one_dimension_takes_go_in_parts() {
+        for factor in [2, 4] {
+            let most = PART * factor;
+            // one more console group: a second part of one host group, from the next
+            // multiple of `factor` on
+            let (parts, ran) = run(most + 1, factor, true);
+            assert_eq!(parts, [(0, PART), (most, 1)]);
+            assert!(ran.iter().copied().eq(0..most + 1));
+            let (parts, ran) = run(2 * most + factor + 1, factor, true);
+            assert_eq!(parts, [(0, PART), (most, PART), (2 * most, 2)]);
+            assert!(ran.iter().copied().eq(0..2 * most + factor + 1));
+            // every part within what the host runs in one dimension
+            assert!(parts.iter().all(|&(first, groups)| groups <= PART && first % factor == 0));
+            // a program that takes no first group's number: one dispatch, as the title's is
+            // one without the switch
+            assert_eq!(run(most + 1, factor, false).0, [(0, PART + 1)]);
+        }
+        // the largest count that is not the mark of a dispatch not divided
+        let parts: Vec<_> = fused_parts(u32::MAX - 1, 4, true).collect();
+        assert_eq!(parts.len(), 16385);
+        assert_eq!(parts.iter().map(|p| u64::from(p.1)).sum::<u64>(), u64::from((u32::MAX - 1).div_ceil(4)));
+        assert_eq!(parts.last(), Some(&(16384 * PART * 4, (u32::MAX - 1).div_ceil(4) - 16384 * PART)));
+    }
+}
+
+/// [`group_base`] of a pipeline whose indirect dispatches are executed in
+/// parts: its program's record has no bound `crate::indirect::bounded`
+/// knows.
+fn indirect_split(p: &crate::pipeline::host::HostPipeline) -> Option<(u32, u32)> {
+    // Worked out when the pipeline was made (`LARP_INDIRECT_CACHED`).
+    if indirect_cached() {
+        return p.indirect_split;
+    }
+    let based = group_base(p)?;
+    let exempt = p.stages.first().and_then(|stage| crate::indirect::bounded(stage.shader.hash.as_str()));
+    exempt.is_none().then_some(based)
+}
+
+/// `LARP_INDIRECT_CACHED` (on unless `0`): what an indirect execution and a
+/// dispatch look up of their pipeline is worked out once, when the pipeline
+/// is made, and read from it (where its program takes its first group's
+/// number, and whether its indirect dispatches are executed in parts:
+/// `HostPipeline::group_base`, `HostPipeline::indirect_split`); an indirect
+/// draw or mesh dispatch is prepared with the pipeline the execution looked
+/// up, not with a second look-up of it; and the host command signature is
+/// used where the thread keeps it, with no reference taken and given back
+/// at each execution (the signature of a dispatch's parts is asked for only
+/// where there are parts). The host list gets the same calls either way.
+/// `0`: each is looked up at every execution, as it was.
+fn indirect_cached() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("LARP_INDIRECT_CACHED").is_none_or(|v| v != "0");
+        tracing::info!(
+            on,
+            "indirect executions read their pipeline's group base and split from the pipeline and use the thread's command signature in place (LARP_INDIRECT_CACHED; 0 turns it off)"
+        );
+        on
+    })
+}
+
+thread_local! {
+    /// The host command signatures this thread asked for
+    /// ([`host_signature`]), by kind and stride: the shared list's lock is
+    /// taken at a thread's first ask of a kind only.
+    static MINE_SIGNATURES: std::cell::RefCell<Vec<((u32, u32), ID3D12CommandSignature)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Whether there is a host command signature for one argument of `kind`
+/// with records `stride` bytes apart ([`host_signature`]), made at the first
+/// ask and from then on among this thread's ([`with_host_signature`]).
+fn has_host_signature(kind: u32, stride: u32) -> bool {
+    if MINE_SIGNATURES.with_borrow(|m| m.iter().any(|(k, _)| *k == (kind, stride))) {
+        return true;
+    }
+    let Some(signature) = host_signature_made(kind, stride) else {
+        return false;
+    };
+    MINE_SIGNATURES.with_borrow_mut(|m| m.push(((kind, stride), signature)));
+    true
+}
+
+/// `f` with this thread's host command signature of `kind` and `stride`,
+/// where it is kept (no reference of its own is taken); `None` before
+/// [`has_host_signature`] found it on this thread.
+fn with_host_signature<R>(kind: u32, stride: u32, f: impl FnOnce(&ID3D12CommandSignature) -> R) -> Option<R> {
+    MINE_SIGNATURES.with_borrow(|m| m.iter().find(|(k, _)| *k == (kind, stride)).map(|(_, s)| f(s)))
+}
+
 /// The host command signature for one argument of `kind` with records
 /// `stride` bytes apart (no root arguments, so no root signature), made
-/// once.
+/// once; a reference of the caller's own.
 fn host_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
-    type Made = Vec<((u32, u32), ID3D12CommandSignature)>;
-    // Each thread keeps the ones it asked for: the lock is taken at a
-    // thread's first ask of a kind only.
-    thread_local! {
-        static MINE: std::cell::RefCell<Made> = const { std::cell::RefCell::new(Vec::new()) };
+    if !has_host_signature(kind, stride) {
+        return None;
     }
-    let mine = MINE.with_borrow(|m| m.iter().find(|(k, _)| *k == (kind, stride)).map(|(_, s)| s.clone()));
-    if mine.is_some() {
-        return mine;
-    }
-    let signature = host_signature_made(kind, stride)?;
-    MINE.with_borrow_mut(|m| m.push(((kind, stride), signature.clone())));
-    Some(signature)
+    with_host_signature(kind, stride, Clone::clone)
 }
 
 /// [`host_signature`], from the signatures every thread shares.
@@ -7405,5 +7777,30 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
     {
         // SAFETY: an open list on a device that supports depth bounds.
         unsafe { l1.OMSetDepthBounds(min, max) };
+    }
+}
+
+#[cfg(test)]
+mod heap_picks_tests {
+    use super::{HEAP_PICKS, Picks, forget_heap_at};
+
+    #[test]
+    fn forgetting_a_heap_drops_only_that_heaps_picks() {
+        let (gone, kept) = (usize::MAX - 1, usize::MAX - 2);
+        {
+            let mut guard = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
+            let picks = guard.get_or_insert_with(Default::default);
+            picks.insert(gone, Picks::default());
+            picks.insert(kept, Picks::default());
+        }
+
+        forget_heap_at(gone);
+
+        let guard = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
+        let picks = guard.as_ref().expect("the cache is made");
+        assert!(!picks.contains_key(&gone), "the destroyed heap's picks must go");
+        assert!(picks.contains_key(&kept), "another heap's picks must stay");
+        drop(guard);
+        forget_heap_at(kept);
     }
 }

@@ -2,7 +2,8 @@
 //! the build is `larp_game::hooks`, the detours are the loader's, and
 //! what a hook learns goes to the graphics side.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 /// Patches the title's constant buffer uploads in the image at `base` to
 /// allocate on 256 bytes of the transient pool, if it is a build we have
@@ -37,6 +38,165 @@ pub fn constant_uploads(blake3_hex: &str, base: usize) {
         "hook: {placed} of {} constant buffer uploads allocate on 256 bytes of the transient pool (bound in place)",
         hooks.constant_alignments.len()
     );
+}
+
+/// `fence_wait` as it was, and where the title's default comparison helper
+/// is (`larp_game::hooks::FenceWait`).
+static FENCE_WAIT: AtomicUsize = AtomicUsize::new(0);
+static DEFAULT_COMPARE: AtomicUsize = AtomicUsize::new(0);
+/// How the detour's waits ended: the title's own wait (a descriptor or a
+/// fence it does not take), the value reached at once, within the spin,
+/// after a wake, after a timeout; and the timeouts with the value not yet
+/// reached.
+static FALLBACKS: AtomicU64 = AtomicU64::new(0);
+static FAST_HITS: AtomicU64 = AtomicU64::new(0);
+static SPIN_HITS: AtomicU64 = AtomicU64::new(0);
+static WAKE_HITS: AtomicU64 = AtomicU64::new(0);
+static TIMEOUT_HITS: AtomicU64 = AtomicU64::new(0);
+static TIMEOUTS: AtomicU64 = AtomicU64::new(0);
+
+/// The longest one wait on the fence's address lasts before the value is
+/// looked at again. Every advance of the value wakes the waiters at once
+/// (`larp_gpu::fence` `set`), so this only bounds a missed wake; 25 ms keeps
+/// a GPU-bound frame of 16 to 35 ms from waking on a 1 ms timer all along.
+const FENCE_WAIT_TIMEOUT_MS: u32 = 25;
+
+/// Spins of the value before the wait on its address: a value about to be
+/// reached is met without a kernel call.
+const FENCE_WAIT_SPINS: u32 = 64;
+
+/// A fence descriptor as the title passes it (`{context, compare}`).
+#[repr(C)]
+struct FenceDesc {
+    context: usize,
+    compare: usize,
+}
+
+/// The title's default comparison: the fence's value is at or past
+/// `expected` when the difference has bit 55 clear (a wrapping compare).
+fn fence_reached(observed: u64, expected: u64) -> bool {
+    observed.wrapping_sub(expected) & 0x0080_0000_0000_0000 == 0
+}
+
+/// In place of the title's `fence_wait(fence, value, desc, mode)`: for a
+/// plain descriptor (no context, the default comparison) on a fence with an
+/// aligned value, the value is compared as the title does, spun on
+/// [`FENCE_WAIT_SPINS`] times, then waited for on its address (woken by the
+/// fence's every advance) instead of the title's spin, which keeps a core
+/// busy for the whole wait. Anything else, and a value of all ones (a lost
+/// device), goes to the title's own wait. Four arguments; nothing returned.
+extern "system" fn fence_wait_detour(fence: *const c_void, expected: u64, desc: *const FenceDesc, mode: u8) {
+    let fallback = || {
+        FALLBACKS.fetch_add(1, Ordering::Relaxed);
+        type Original = extern "system" fn(*const c_void, u64, *const FenceDesc, u8);
+        // SAFETY: the function as it was, with its own arguments.
+        let original: Original = unsafe { std::mem::transmute(FENCE_WAIT.load(Ordering::Acquire)) };
+        original(fence, expected, desc, mode);
+    };
+    if fence.is_null() || desc.is_null() {
+        return fallback();
+    }
+    // SAFETY: the title passes a live descriptor for this call.
+    let desc = unsafe { &*desc };
+    if desc.context != 0 || desc.compare != DEFAULT_COMPARE.load(Ordering::Relaxed) {
+        return fallback();
+    }
+    type Address = extern "system" fn(*const c_void) -> u64;
+    // SAFETY: the title's live fence object; its vtable slot 12 (0x60) is
+    // the value's address (`larp_gpu::fence` `gpu_address`).
+    let address: Address = unsafe {
+        let vtable = *fence.cast::<*const usize>();
+        std::mem::transmute(*vtable.add(0x60 / size_of::<usize>()))
+    };
+    let at = address(fence);
+    if at == 0 || at & 7 != 0 {
+        return fallback();
+    }
+    // SAFETY: the fence's own aligned value, alive while the title waits on
+    // its fence.
+    let value = unsafe { &*(at as *const AtomicU64) };
+    let mut observed = value.load(Ordering::Acquire);
+    if observed == u64::MAX {
+        return fallback();
+    }
+    if fence_reached(observed, expected) {
+        FAST_HITS.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    for _ in 0..FENCE_WAIT_SPINS {
+        std::hint::spin_loop();
+        observed = value.load(Ordering::Acquire);
+        if observed == u64::MAX {
+            return fallback();
+        }
+        if fence_reached(observed, expected) {
+            SPIN_HITS.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+    }
+    loop {
+        // SAFETY: `at` is the fence's aligned live value and `observed` a
+        // local u64.
+        let woken = unsafe {
+            larp_hle::wait_on_address(at as *const c_void, (&raw const observed).cast(), 8, FENCE_WAIT_TIMEOUT_MS)
+        };
+        observed = value.load(Ordering::Acquire);
+        if observed == u64::MAX {
+            return fallback();
+        }
+        if fence_reached(observed, expected) {
+            let hits = if woken { &WAKE_HITS } else { &TIMEOUT_HITS }.fetch_add(1, Ordering::Relaxed) + 1;
+            if hits == 1 || (hits >= 64 && hits.is_power_of_two()) || hits.is_multiple_of(4096) {
+                let line = format!(
+                    "hook: title fence waits so far: {} at once, {} in the spin, {} woken, {} after a timeout ({} \
+                     timeouts), {} by the title's own wait",
+                    FAST_HITS.load(Ordering::Relaxed),
+                    SPIN_HITS.load(Ordering::Relaxed),
+                    WAKE_HITS.load(Ordering::Relaxed),
+                    TIMEOUT_HITS.load(Ordering::Relaxed),
+                    TIMEOUTS.load(Ordering::Relaxed),
+                    FALLBACKS.load(Ordering::Relaxed),
+                );
+                if hits == 1 {
+                    tracing::info!("{line}");
+                } else {
+                    tracing::debug!("{line}");
+                }
+            }
+            return;
+        }
+        if !woken {
+            TIMEOUTS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Detours the title's fence wait in the image at `base`, if it is a build
+/// we have it for (`larp_game::hooks::FenceWait`) and `LARP_OPT_FENCE_WAIT`
+/// is not `0`: a wait on a fence then blocks on the fence's value instead
+/// of spinning a core until the GPU side advances it ([`fence_wait_detour`]),
+/// CPU time a machine of four cores misses. Off, the title spins as it
+/// ships. Call before the title runs.
+pub fn fence_wait(blake3_hex: &str, base: usize) {
+    if !larp_hle::opt_fence_wait() {
+        return;
+    }
+    let Some(hook) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.fence_wait) else {
+        tracing::debug!("hook: none for this build (fence wait): the title spins on its fences");
+        return;
+    };
+    DEFAULT_COMPARE.store(base + hook.default_compare, Ordering::Relaxed);
+    // Before the detour: no wait on an address misses a wake.
+    larp_hle::wake_address_waiters();
+    let f = hook.wait;
+    // SAFETY: the table is for this exact image (its hash), mapped at
+    // `base`, and no title code runs yet.
+    match unsafe {
+        larp_loader::detour(base + f.rva, f.entry, f.rip_relative, fence_wait_detour as *const () as usize, &FENCE_WAIT)
+    } {
+        Ok(()) => tracing::info!("hook: the title's fence wait at title+{:#x} waits on the fence's address", f.rva),
+        Err(e) => tracing::warn!("hook: the title's fence wait at title+{:#x} not placed: {e}; it spins", f.rva),
+    }
 }
 
 /// The write-combined heap's size given to the title in place of the
@@ -228,7 +388,9 @@ pub fn capacities(blake3_hex: &str, base: usize) {
 /// other output; each is this layer's own footprint of an RGBA8 target
 /// (`larp_gpu` `resource.rs` `footprint`: 64 KiB tiles of 128x128).
 /// 1920x1080 0x5200000, 2560x1440 0x5E00000, 1664x936 0x4E00000, 1280x720
-/// 0x4800000. Patched now where the run's size is known (the environment),
+/// 0x4800000, and for the sizes the title lists only once listed for the run
+/// ([`display_mode`]) 2560x1600 0x6200000, 1920x1200 0x5400000, 3440x1440
+/// 0x6A00000. Patched now where the run's size is known (the environment),
 /// else at the title's first settings apply, which names it and comes
 /// before the device is made.
 // shortcut: two buffers a set (the title makes three with triple buffering
@@ -274,6 +436,74 @@ fn patch_backbuffer_budget(sites: &[(usize, u8, u32); 2], base: usize, w: u32, h
         }
     }
     tracing::info!("hook: back-buffer block of {size:#x} bytes for a {w}x{h} output (the UI plane at 4K), {patched} of 2 budgets patched");
+}
+
+/// An output size asked for this run that the title does not list among its
+/// display modes (2560x1600, 1920x1200, 3440x1440; it lists five 16:9
+/// sizes), listed in the image at `base` in place of its SDR mode, if it is a
+/// build we have them for (`larp_game::hooks::DisplayModes`). The title takes
+/// its display size (its window, its back buffers, its UI targets, the
+/// output its upscaler is made for) from the mode of its list that matches
+/// the output setting, else the nearest listed one: the scene would then
+/// follow the setting while the rest stayed at that other size, and the back
+/// buffers' budget, sized from the setting, would not fit. Listed, every one
+/// of those is the output's from the start. The SDR mode (the list's 4K
+/// entry) is compared before it is written; where it cannot be, the run's
+/// output is the nearest listed size instead, and that is said. A listed
+/// size, or none asked, changes nothing. The console's display reports the
+/// size too, once the run's output is final ([`display_report`]). Call
+/// before the title runs, before [`capacities`] (whose budget is sized from
+/// the run's output).
+pub fn display_mode(blake3_hex: &str, base: usize) {
+    let Some(m) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.display_modes.as_ref()) else {
+        tracing::debug!("hook: none for this build (display modes): only the title's own sizes are listed");
+        return;
+    };
+    let Some((w, h)) = larp_hle::settings::output_size().filter(|size| !m.listed.contains(size)) else {
+        larp_hle::settings::display_modes(m.listed, None);
+        return;
+    };
+    let bytes = |mode: [u32; 4]| {
+        let mut b = [0u8; 16];
+        for (to, from) in b.chunks_exact_mut(4).zip(mode) {
+            to.copy_from_slice(&from.to_le_bytes());
+        }
+        b
+    };
+    let [_, _, rate, per] = m.stock;
+    // SAFETY: the table is for this exact image (its hash), mapped at
+    // `base`; the 16 bytes are compared before the write, and no title code
+    // runs yet (nothing has read the mode list).
+    match unsafe { larp_loader::patch(base + m.sdr_mode, &bytes(m.stock), &bytes([w, h, rate, per])) } {
+        Ok(()) => {
+            let mut listed = m.listed;
+            listed[4] = (w, h);
+            larp_hle::settings::display_modes(listed, Some((w, h)));
+            println!(
+                "resolution     {w}x{h} listed among the title's display modes in place of its {}x{} SDR mode",
+                m.stock[0], m.stock[1]
+            );
+        }
+        Err(e) => {
+            larp_hle::settings::display_modes(m.listed, None);
+            let Some((lw, lh)) = larp_hle::settings::unlisted_output(w, h) else { return };
+            tracing::warn!("hook: the title's SDR mode at title+{:#x} not written: {e}", m.sdr_mode);
+            if let Some(was) = larp_hle::settings::force_output_size(lw, lh) {
+                println!(
+                    "resolution     the title's output size this run: {lw}x{lh} in place of {was}: the title does not \
+                     list {w}x{h} and its display modes could not be changed ({e})"
+                );
+            }
+        }
+    }
+}
+
+/// The console's display reports this run's output where [`display_mode`]
+/// listed it and it is still the run's output (`larp_hle::settings`
+/// `report_display`). Call after the run's output size is final, before
+/// the title runs.
+pub fn display_report() {
+    larp_hle::settings::report_display();
 }
 
 /// The title's functions as they were, for the detours below, and where
@@ -1898,6 +2128,54 @@ pub fn settings(blake3_hex: &str, base: usize) {
     larp_hle::settings::hooked(m, live);
 }
 
+/// `LARP_LOD_HOLD`: on unless `0` or `off` (read once, said once).
+fn lod_hold_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_LOD_HOLD").is_ok_and(|v| matches!(v.trim(), "0" | "off"));
+        tracing::info!(on, "settings: the world LOD scale held at what lod_scale asks (LARP_LOD_HOLD)");
+        on
+    })
+}
+
+/// Holds the title's world LOD scale at the value the layer's `lod_scale`
+/// option asked for, in the image at `base`, if it is a build we have it
+/// for (`larp_game::hooks::LodScale`) and `LARP_LOD_HOLD` is not `0`. The
+/// title's LOD start-up stores 1.0 into it and a subsystem init 0.0, and its
+/// per-frame consumer divides by it, so either would leave the setting
+/// ignored (or the distances infinite) for the rest of the session, about
+/// 40 s into a run. With the option at default nothing is ever written
+/// (`larp_hle::settings` `lod_scale_once`). The check runs inside the
+/// settings manager update's condition, which the title asks every frame in
+/// the world; when that is not hooked, a thread every half second instead.
+/// The metres global beside it is only written by the title's own settings
+/// apply and never clobbered, so the hold never writes it. Call before the
+/// title runs, after [`settings`].
+pub fn lod_scale(blake3_hex: &str, base: usize) {
+    const WITHOUT: &str = "the title's LOD start-up wins after it runs";
+    let Some(r) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.lod_scale.as_ref()) else {
+        tracing::warn!("hook: none for this build (lod scale hold): {WITHOUT}");
+        return;
+    };
+    if !lod_hold_on() {
+        return;
+    }
+    larp_hle::settings::lod_scale_at(base + r.scale);
+    if larp_hle::settings::live() {
+        return;
+    }
+    tracing::info!("settings: the update's condition is not watched: object detail distance held by a thread");
+    let started = std::thread::Builder::new().name("larp-lod".to_owned()).spawn(|| {
+        loop {
+            larp_hle::settings::lod_scale_once();
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+    });
+    if let Err(error) = started {
+        tracing::warn!("settings: object detail distance is not held, its thread did not start: {error}");
+    }
+}
+
 /// Mip streaming's decisions as they were, for the diagnostics counts
 /// (`larp_gpu::texevents::mips`): add entry, eligible, lower caps,
 /// records' expiry, handle release, record init, owner band (the swap-in's
@@ -2279,6 +2557,77 @@ pub fn speech(blake3_hex: &str, base: usize) {
         match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) } {
             Ok(()) => tracing::debug!("hook: {name} at title+{:#x} (speech lines)", f.rva),
             Err(e) => tracing::warn!("hook: {name} at title+{:#x} not placed: {e} (speech lines)", f.rva),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FENCE_WAIT_TIMEOUT_MS, backbuffer_budget_for, fence_reached};
+
+    /// The build every table entry below is for.
+    const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+
+    /// The two globals are where the title keeps them: the scale the LOD
+    /// start-up resets and the metres the apply makes of it.
+    #[test]
+    fn the_lod_globals_are_where_the_title_keeps_them() {
+        let r = larp_game::hooks::hooks(RETAIL_BUILD).and_then(|h| h.lod_scale).expect("the build's entry");
+        assert_eq!(r.scale, 0x0a15_e200);
+        assert_eq!(r.metres, 0x06b5_20b0);
+    }
+
+    #[test]
+    fn fence_wait_uses_the_titles_wrapping_comparison() {
+        assert!(fence_reached(42, 42));
+        assert!(!fence_reached(41, 42));
+        assert!(fence_reached(1, u64::MAX - 1));
+        assert!(!fence_reached(0x0080_0000_0000_0000, 0));
+    }
+
+    #[test]
+    fn fence_wait_timeout_avoids_1ms_timer_polling_and_stays_bounded() {
+        const {
+            assert!(FENCE_WAIT_TIMEOUT_MS >= 16);
+            assert!(FENCE_WAIT_TIMEOUT_MS <= 100);
+        }
+    }
+
+    /// The SDR mode compared before it is written is the stock 3840x2160 at
+    /// 60 Hz whose 16 bytes hash to the value other ports of this patch
+    /// check, and it is the last of the sizes the title lists.
+    #[test]
+    fn the_sdr_mode_is_the_stock_4k_one() {
+        let m = larp_game::hooks::hooks(RETAIL_BUILD).and_then(|h| h.display_modes).expect("the build's entry");
+        let mut bytes = [0u8; 16];
+        for (to, from) in bytes.chunks_exact_mut(4).zip(m.stock) {
+            to.copy_from_slice(&from.to_le_bytes());
+        }
+        assert_eq!(
+            blake3::hash(&bytes).to_hex().as_str(),
+            "abfb5438d8153b6a0b8d08f33f4f0066e5383925b55aacc5f669131f3f51d4cf"
+        );
+        assert_eq!(m.listed[4], (m.stock[0], m.stock[1]));
+    }
+
+    /// The back buffers' budget: the stock at 4K, the documented values for
+    /// the listed sizes, and for the sizes listed only for a run.
+    #[test]
+    fn the_backbuffer_budget_fits_every_offered_size() {
+        assert_eq!(backbuffer_budget_for(3840, 2160), None);
+        assert_eq!(backbuffer_budget_for(2560, 1440), Some(0x5E0_0000));
+        assert_eq!(backbuffer_budget_for(1920, 1080), Some(0x520_0000));
+        assert_eq!(backbuffer_budget_for(1664, 936), Some(0x4E0_0000));
+        assert_eq!(backbuffer_budget_for(1280, 720), Some(0x480_0000));
+        assert_eq!(backbuffer_budget_for(2560, 1600), Some(0x620_0000));
+        assert_eq!(backbuffer_budget_for(1920, 1200), Some(0x540_0000));
+        assert_eq!(backbuffer_budget_for(3440, 1440), Some(0x6A0_0000));
+        // Each leaves under 2 MiB of the block, as the title checks.
+        for (w, h) in [(2560, 1600), (1920, 1200), (3440, 1440)] {
+            let tiles = |w: u32, h: u32| u64::from(w.div_ceil(128)) * u64::from(h.div_ceil(128)) * 0x10000;
+            let used = 2 * tiles(3840, 2160) + 2 * tiles(w, h);
+            let budget = u64::from(backbuffer_budget_for(w, h).unwrap());
+            assert!(budget >= used && budget - used < 0x20_0000, "{w}x{h}");
         }
     }
 }

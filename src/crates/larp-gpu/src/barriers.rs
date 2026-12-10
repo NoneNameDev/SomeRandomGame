@@ -446,6 +446,27 @@ impl Global {
         LAYOUTS.iter().any(|layout| textures & !layout == 0)
     }
 
+    /// The one global barrier that orders what `self` and `other` order, if
+    /// D3D12 takes it: the same SyncBefore and SyncAfter, each access the
+    /// two OR-ed, any (COMMON) where either is any (OR-ing COMMON, no bit,
+    /// would narrow it to the other's bits). A NO_ACCESS on any side is
+    /// merged with nothing (it goes with no other bit), and the result must
+    /// pass [`Global::global_takes`], as each entry recorded does.
+    fn merged(&self, other: &Global) -> Option<Global> {
+        if self.sync != other.sync {
+            return None;
+        }
+        if self.access.iter().chain(&other.access).any(|&a| a & ACCESS_NO_ACCESS != 0) {
+            return None;
+        }
+        let side = |a: u32, b: u32| if a == ACCESS_COMMON || b == ACCESS_COMMON { ACCESS_COMMON } else { a | b };
+        let merged = Global {
+            sync: self.sync,
+            access: [side(self.access[0], other.access[0]), side(self.access[1], other.access[1])],
+        };
+        merged.global_takes().then_some(merged)
+    }
+
     /// Whether its values are in the image of the title's mappings.
     fn known(&self) -> bool {
         let access = |a: u32| a == ACCESS_NO_ACCESS || a & !ACCESS_IMAGE == 0;
@@ -551,6 +572,88 @@ fn layout_name(layout: u32) -> String {
     if layout == u32::MAX { "UNDEFINED".to_owned() } else { layout.to_string() }
 }
 
+/// The accesses a shader or a fixed-function stage reads a buffer by
+/// (vertex, constant, index buffer, shader resource, indirect arguments).
+const BUFFER_READS: u32 = 0x1 | 0x2 | 0x4 | ACCESS_SHADER_RESOURCE | ACCESS_INDIRECT_ARGUMENT;
+
+/// `LARP_COPY_WAIT_NAMED` (on unless `=0`): the layer's wait before a copy
+/// from a buffer on the card ([`Wait::CopyBefore`]) names the accesses it
+/// orders, unordered access and the buffer reads before, the copy's after,
+/// in place of any access before and after. Measured on an RTX 3060
+/// (native D3D12): with any access to any a copy of a buffer that pixel
+/// shaders had written through unordered access read the bytes as they
+/// were before those writes, in every frame of 200; with the named accesses
+/// none did. The named form also costs the card nothing by itself, where
+/// any to any stopped it for about 4 us. `=0`: any access, as before.
+fn copy_wait_named() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_COPY_WAIT_NAMED").is_ok_and(|v| v.trim() == "0");
+        tracing::info!(
+            on,
+            "barriers: the wait before a copy from a buffer names unordered access and the reads before it (LARP_COPY_WAIT_NAMED; 0 for any access)"
+        );
+        on
+    })
+}
+
+/// `LARP_BARRIER_MERGE` (on unless `=0`): a title call's global barriers
+/// merged into as few as order the same ([`merge_globals`]); `=0`, only
+/// exact duplicates dropped, as before.
+fn merge_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_BARRIER_MERGE").is_ok_and(|v| v.trim() == "0");
+        if on {
+            tracing::info!(
+                "barriers: a title call's global barriers merged (one full barrier absorbs the rest, same syncs \
+                 OR their accesses; LARP_BARRIER_MERGE=0 for exact duplicates only)"
+            );
+        } else {
+            tracing::info!("barriers: a title call's global barriers deduplicated only (LARP_BARRIER_MERGE=0)");
+        }
+        on
+    })
+}
+
+/// A call's global barriers `kept` merged in place, all of one `Barrier`
+/// call's one global group (no global is ordered against another of the
+/// call, nor moved past a texture barrier: they stay one group). With
+/// [`FULL`] among them, it alone (it orders all work and any access
+/// before and after). Otherwise each is merged into the first earlier one
+/// it merges with ([`Global::merged`]: an exact duplicate merges into
+/// itself), else kept in its place; and if a merge made [`FULL`], it
+/// alone. The number merged into an earlier one, and the number dropped
+/// under [`FULL`].
+fn merge_globals(kept: &mut Vec<Global>) -> (u32, u32) {
+    if kept.len() <= 1 {
+        return (0, 0);
+    }
+    let under_full = |kept: &mut Vec<Global>| {
+        let dropped = kept.len() as u32 - 1;
+        kept.clear();
+        kept.push(FULL);
+        dropped
+    };
+    if kept.contains(&FULL) {
+        return (0, under_full(kept));
+    }
+    let mut out = 0usize;
+    for i in 0..kept.len() {
+        let g = kept[i];
+        if let Some((at, m)) = kept[..out].iter().enumerate().find_map(|(at, p)| p.merged(&g).map(|m| (at, m))) {
+            kept[at] = m;
+        } else {
+            kept[out] = g;
+            out += 1;
+        }
+    }
+    let merged = (kept.len() - out) as u32;
+    kept.truncate(out);
+    let dropped = if out > 1 && kept.contains(&FULL) { under_full(kept) } else { 0 };
+    (merged, dropped)
+}
+
 /// What a title call states, read.
 #[derive(Default)]
 pub(crate) struct Read {
@@ -565,6 +668,10 @@ pub(crate) struct Read {
     widened: u32,
     /// Kept entries given any access ([`Read::host_access`]).
     any_access: u32,
+    /// Kept entries merged into an earlier one and dropped under a full
+    /// barrier ([`Read::coalesce`], [`merge_globals`]).
+    merged: u32,
+    under_full: u32,
     /// The call's texture entries as barriers on the host textures, in the
     /// title's order ([`Read::texture`]), and the host textures they
     /// borrow.
@@ -604,6 +711,8 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     read.orders_indirect = false;
     read.widened = 0;
     read.any_access = 0;
+    read.merged = 0;
+    read.under_full = 0;
     read.textures.clear();
     read.copies.clear();
     read.says.clear();
@@ -730,16 +839,26 @@ impl Read {
             if !g.global_takes() {
                 g.access = [ACCESS_COMMON, ACCESS_COMMON];
                 self.any_access += 1;
+                crate::cardzones::note(crate::cardzones::TITLE_GIVEN_ANY, 1);
             }
         }
         #[cfg(feature = "diagnostics")]
         stats::add(stats::ANY_ACCESS, u64::from(self.any_access));
     }
 
-    /// Deduplicates exact identical global barriers within a single `Barrier`
-    /// call without altering any distinct sync/access semantics.
+    /// The kept entries merged ([`merge_globals`], `LARP_BARRIER_MERGE`), or
+    /// with it `=0` exact duplicates within the call dropped.
     fn coalesce(&mut self) {
         if self.kept.len() <= 1 {
+            return;
+        }
+        if merge_on() {
+            (self.merged, self.under_full) = merge_globals(&mut self.kept);
+            #[cfg(feature = "diagnostics")]
+            {
+                stats::add(stats::GLOBALS_MERGED, u64::from(self.merged));
+                stats::add(stats::GLOBALS_UNDER_FULL, u64::from(self.under_full));
+            }
             return;
         }
         let mut out_len = 0usize;
@@ -899,6 +1018,14 @@ pub(crate) fn describe(count: u32, groups: *const u8, read: &Read, recorded: &st
     } else {
         widened
     };
+    let widened = if read.merged + read.under_full > 0 {
+        format!(
+            "{widened} ({} merged into one of the same syncs, {} dropped under a full barrier)",
+            read.merged, read.under_full
+        )
+    } else {
+        widened
+    };
     text.push_str(&format!(
         " -> {} global{widened}, {} dropped (SyncBefore NONE {}, SyncAfter NONE {}){}; {recorded}",
         read.kept.len(),
@@ -916,9 +1043,15 @@ pub(crate) enum Wait {
     /// After the clamp's dispatch, before the executions read its scratch
     /// (`crate::indirect`).
     ClampAfter,
-    /// Before a copy on the card (`crate::list` `copy_owned`, the texture
-    /// and buffer copies of memory the GPU owns).
+    /// Before a copy on the card whose source is a buffer (`crate::list`
+    /// `copy_owned`, the buffer copies of memory the GPU owns, and the
+    /// upload of a texture from a host copy).
     CopyBefore,
+    /// Before a copy on the card whose source is a texture (the copy of a
+    /// texture into its host copy): any access before, as it was, since a
+    /// global barrier cannot name a target's or depth texture's access
+    /// beside a buffer's.
+    CopyBeforeFromTexture,
     /// Between the two copies through a list buffer of `copy_owned`.
     CopyBetween,
     /// After a copy on the card.
@@ -948,7 +1081,13 @@ impl Wait {
                 sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT],
                 access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT],
             },
-            Wait::CopyBefore => Global { sync: [SYNC_ALL_SHADING, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] },
+            Wait::CopyBefore if copy_wait_named() => Global {
+                sync: [SYNC_ALL_SHADING, SYNC_COPY],
+                access: [BUFFER_READS | ACCESS_UNORDERED_ACCESS, ACCESS_COPY_SOURCE | ACCESS_COPY_DEST],
+            },
+            Wait::CopyBefore | Wait::CopyBeforeFromTexture => {
+                Global { sync: [SYNC_ALL_SHADING, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] }
+            }
             Wait::CopyBetween => Global { sync: [SYNC_COPY, SYNC_COPY], access: [ACCESS_COPY_SOURCE, ACCESS_COPY_DEST] },
             Wait::CopyAfter => Global { sync: [SYNC_COPY, SYNC_ALL], access: [ACCESS_COPY_DEST, ACCESS_COMMON] },
             #[cfg(feature = "diagnostics")]
@@ -961,6 +1100,7 @@ impl Wait {
         match self {
             Wait::ClampAfter => "after a clamp",
             Wait::CopyBefore => "before a copy on the card",
+            Wait::CopyBeforeFromTexture => "before a copy from a texture on the card",
             Wait::CopyBetween => "between the copies through a list buffer",
             Wait::CopyAfter => "after a copy on the card",
             Wait::Dump => "before the dump's copies of the draw above",
@@ -971,7 +1111,7 @@ impl Wait {
     fn site(self) -> usize {
         match self {
             Wait::ClampAfter => stats::SITE_CLAMP_AFTER,
-            Wait::CopyBefore => stats::SITE_COPY_BEFORE,
+            Wait::CopyBefore | Wait::CopyBeforeFromTexture => stats::SITE_COPY_BEFORE,
             Wait::CopyBetween => stats::SITE_COPY_BETWEEN,
             Wait::CopyAfter => stats::SITE_COPY_AFTER,
             Wait::Dump => stats::SITE_DUMP,
@@ -995,12 +1135,38 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     }
     #[cfg(feature = "diagnostics")]
     crate::passes::by(wait.site());
+    crate::cardzones::note(
+        match wait {
+            Wait::ClampAfter => crate::cardzones::WAIT_CLAMP_AFTER,
+            Wait::CopyBefore | Wait::CopyBeforeFromTexture => crate::cardzones::WAIT_COPY_BEFORE,
+            Wait::CopyBetween => crate::cardzones::WAIT_COPY_BETWEEN,
+            Wait::CopyAfter => crate::cardzones::WAIT_COPY_AFTER,
+            #[cfg(feature = "diagnostics")]
+            Wait::Dump => crate::cardzones::WAIT_COPY_BEFORE,
+        },
+        1,
+    );
     record(&list.list7, &[wait.global()], &[]);
 }
 
 /// One `Barrier` call of the global barriers `globals` and the texture
 /// barriers `textures` (not both empty), a group of each kind there is.
 fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
+    if crate::cardzones::times() {
+        use crate::cardzones as z;
+        // Accesses of a render target and of a depth texture.
+        const TARGETS: u32 = 0x8 | 0x20 | 0x40;
+        let any = |a: [u32; 2]| a == [ACCESS_COMMON, ACCESS_COMMON];
+        let target = |a: [u32; 2]| a[0] != ACCESS_NO_ACCESS && a[1] != ACCESS_NO_ACCESS && (a[0] | a[1]) & TARGETS != 0;
+        z::note(z::BARRIER_CALLS, 1);
+        z::note(z::GLOBALS, globals.len() as u64);
+        z::note(z::GLOBALS_ANY, globals.iter().filter(|g| any(g.access)).count() as u64);
+        z::note(z::GLOBALS_TARGET, globals.iter().filter(|g| target(g.access)).count() as u64);
+        z::note(z::TEXTURES, textures.len() as u64);
+        z::note(z::TEXTURES_ANY, textures.iter().filter(|t| any(t.access)).count() as u64);
+        z::note(z::TEXTURES_TARGET, textures.iter().filter(|t| target(t.access)).count() as u64);
+        z::note(z::TEXTURES_SAME_LAYOUT, textures.iter().filter(|t| t.layout[0] == t.layout[1]).count() as u64);
+    }
     let mut groups = [D3D12_BARRIER_GROUP::default(), D3D12_BARRIER_GROUP::default()];
     let mut count = 0;
     if !globals.is_empty() {
@@ -1438,7 +1604,9 @@ pub(crate) mod stats {
     pub(crate) const TWINS_IN: usize = 31;
     pub(crate) const TWINS_OUT: usize = 32;
     pub(crate) const TWINS_NOT: usize = 33;
-    const COUNTERS: usize = 34;
+    pub(crate) const GLOBALS_MERGED: usize = 34;
+    pub(crate) const GLOBALS_UNDER_FULL: usize = 35;
+    const COUNTERS: usize = 36;
 
     static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
     /// Entries by their four values (all read, kept or not).
@@ -1518,6 +1686,12 @@ pub(crate) mod stats {
             c[UNKNOWN_VALUES],
             others as f64 / frames,
             objects.len().saturating_sub(1),
+        );
+        tracing::debug!(
+            "  of the kept global barriers per frame, merged within their call (LARP_BARRIER_MERGE): {:.1} into one \
+             of the same syncs, {:.1} dropped under a full barrier",
+            c[GLOBALS_MERGED],
+            c[GLOBALS_UNDER_FULL],
         );
         tracing::debug!(
             "  the layer's own on title textures per frame: {:.1} subresource ranges taken to a copy layout and back at \
@@ -1620,5 +1794,85 @@ pub(crate) mod stats {
             c[SYNC_420],
             c[SYNC_418],
         );
+    }
+}
+
+#[cfg(test)]
+mod merge_tests {
+    use super::*;
+
+    #[test]
+    fn the_named_wait_before_a_copy_is_a_global_barrier_d3d12_takes() {
+        let g = Global {
+            sync: [SYNC_ALL_SHADING, SYNC_COPY],
+            access: [BUFFER_READS | ACCESS_UNORDERED_ACCESS, ACCESS_COPY_SOURCE | ACCESS_COPY_DEST],
+        };
+        assert!(g.global_takes());
+        assert!(!g.orders_indirect());
+    }
+
+    const fn g(sync: [u32; 2], access: [u32; 2]) -> Global {
+        Global { sync, access }
+    }
+    const CS: u32 = SYNC_COMPUTE_SHADING;
+    const UAV: u32 = ACCESS_UNORDERED_ACCESS;
+    const SRV: u32 = ACCESS_SHADER_RESOURCE;
+
+    #[test]
+    fn full_absorbs_the_rest() {
+        let mut v = vec![g([CS, CS], [UAV, SRV]), FULL, g([SYNC_COPY, SYNC_ALL], [ACCESS_COPY_DEST, ACCESS_COMMON])];
+        assert_eq!(merge_globals(&mut v), (0, 2));
+        assert_eq!(v, vec![FULL]);
+    }
+
+    #[test]
+    fn same_syncs_or_their_accesses() {
+        let mut v = vec![
+            g([CS, CS], [UAV, SRV]),
+            g([SYNC_COPY, CS], [ACCESS_COPY_DEST, SRV]),
+            g([CS, CS], [UAV, UAV]),
+            g([CS, CS], [UAV, SRV]),
+        ];
+        assert_eq!(merge_globals(&mut v), (2, 0));
+        assert_eq!(v, vec![g([CS, CS], [UAV, SRV | UAV]), g([SYNC_COPY, CS], [ACCESS_COPY_DEST, SRV])]);
+    }
+
+    #[test]
+    fn common_is_any_not_zero_bits() {
+        let mut v = vec![g([CS, SYNC_ALL], [UAV, ACCESS_COMMON]), g([CS, SYNC_ALL], [SRV, UAV])];
+        assert_eq!(merge_globals(&mut v), (1, 0));
+        assert_eq!(v, vec![g([CS, SYNC_ALL], [UAV | SRV, ACCESS_COMMON])]);
+        // Any before goes only with any after: both become any.
+        let mut v = vec![g([CS, CS], [ACCESS_COMMON, ACCESS_COMMON]), g([CS, CS], [UAV, SRV])];
+        assert_eq!(merge_globals(&mut v), (1, 0));
+        assert_eq!(v, vec![g([CS, CS], [ACCESS_COMMON, ACCESS_COMMON])]);
+    }
+
+    #[test]
+    fn no_access_and_refused_pairs_stay_apart() {
+        let none = g([CS, CS], [UAV, ACCESS_NO_ACCESS]);
+        let mut v = vec![none, g([CS, CS], [UAV, SRV])];
+        assert_eq!(merge_globals(&mut v), (0, 0));
+        assert_eq!(v.len(), 2);
+        // DEPTH_STENCIL_WRITE with SHADER_RESOURCE: no one layout holds both.
+        let ds = SYNC_DEPTH_STENCIL;
+        let mut v = vec![g([ds, ds], [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_DEPTH_STENCIL_WRITE]), g([ds, ds], [SRV, SRV])];
+        assert_eq!(merge_globals(&mut v), (0, 0));
+        assert_eq!(v.len(), 2);
+    }
+
+    #[test]
+    fn full_is_looked_for_first_and_small_calls_pass() {
+        let mut v = vec![
+            g([SYNC_ALL, SYNC_ALL], [UAV, ACCESS_COMMON]),
+            g([CS, CS], [UAV, SRV]),
+            g([SYNC_ALL, SYNC_ALL], [ACCESS_COMMON, ACCESS_COMMON]),
+        ];
+        assert_eq!(merge_globals(&mut v), (0, 2));
+        let mut v = vec![g([SYNC_ALL, SYNC_ALL], [UAV, ACCESS_COMMON]), g([CS, CS], [UAV, SRV])];
+        assert_eq!(merge_globals(&mut v), (0, 0));
+        assert_eq!(v.len(), 2);
+        assert_eq!(merge_globals(&mut vec![FULL]), (0, 0));
+        assert_eq!(merge_globals(&mut Vec::new()), (0, 0));
     }
 }

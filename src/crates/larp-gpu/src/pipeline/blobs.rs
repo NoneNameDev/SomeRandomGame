@@ -507,9 +507,22 @@ pub(crate) fn pipeline(
     kind: &str,
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
-    if WARMING.get().0 && kind != "compute" && on_disk(name) {
+    // Offline (`super::prepare`), in the pass over the translations and with `--check`: nothing
+    // is created, the creation is passed over as below; `--check` notes whether the entry is
+    // there.
+    if let Some(look) = super::prepare::stops() {
+        if look {
+            let present = on_disk(name);
+            super::prepare::blob(|| if present { super::prepare::Blob::Present } else { super::prepare::Blob::Missing });
+        }
+        WARMING.set((WARMING.get().0, true));
+        return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
+    }
+    // (Offline a compute pipeline is made for its blob alone too, and kept by nothing.)
+    if WARMING.get().0 && (kind != "compute" || super::prepare::offline()) && on_disk(name) {
         WARMING.set((true, true));
         PASSED_OVER.fetch_add(1, Relaxed);
+        super::prepare::blob(|| super::prepare::Blob::Present);
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
     }
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
@@ -526,6 +539,7 @@ pub(crate) fn pipeline(
                     COUNTS.with_blob[kind].add(created.elapsed());
                     COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
                     LOADED.fetch_add(1, Relaxed);
+                    super::prepare::blob(|| super::prepare::Blob::Loaded);
                     crate::host::trail(|| {
                         format!(
                             "pipeline blobs: created {} from its blob in {:.1} ms",
@@ -566,10 +580,11 @@ pub(crate) fn pipeline(
     let created = Instant::now();
     let pso = {
         let _call = call("make", name);
-        create(None)?
+        create(None).inspect_err(|e| super::prepare::blob(|| super::prepare::Blob::Refused(e.to_string())))?
     };
     COUNTS.without[kind].add(created.elapsed());
     MADE.fetch_add(1, Relaxed);
+    super::prepare::blob(|| super::prepare::Blob::Made);
     crate::host::trail(|| {
         format!(
             "pipeline blobs: made {} in {:.1} ms ({found})",
@@ -725,6 +740,33 @@ fn write(name: &str, blob: &[u8], replace: bool) {
             }
         }
     }
+}
+
+/// For the offline preparation (`super::prepare`): entries handed to the writer and not
+/// written yet.
+pub(crate) fn queued() -> u64 {
+    COUNTS.queue.load(Relaxed)
+}
+
+/// For the offline preparation: entries written since the start and their bytes, writes that
+/// failed, and pipelines the host gave no blob for.
+pub(crate) fn written() -> [u64; 4] {
+    [
+        COUNTS.written.load(Relaxed),
+        COUNTS.written_bytes.load(Relaxed),
+        COUNTS.write_failed.load(Relaxed),
+        COUNTS.blob_failed.load(Relaxed),
+    ]
+}
+
+/// For the offline preparation: where the entries are kept, and how many the packed store
+/// holds (`None`: loose files).
+pub(crate) fn store() -> Option<(PathBuf, Option<usize>)> {
+    let dir = entries()?;
+    Some(match pack_store() {
+        Some(pack) => (pack.path().to_owned(), Some(pack.len())),
+        None => (dir, None),
+    })
 }
 
 /// Called once a second by the host's sweep: at most

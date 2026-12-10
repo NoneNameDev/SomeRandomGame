@@ -17,6 +17,11 @@
 //! weighted by its alpha (one, one minus alpha): that is what blending
 //! interface elements into a cleared target leaves in it.
 //!
+//! A later plane of another shape than the screen (the title's 16:9
+//! interface plane over an output it does not list, 16:10 or 21:9) is drawn
+//! centred at its own shape instead ([`place`]), as the console shows it on
+//! a 16:9 screen, not stretched out of shape.
+//!
 //! Not read in the title: the blend its own one-plane path uses for the
 //! same picture, and the order under an HDR output mode, where `frame_end`
 //! gives the interface first (the layer reports no such mode).
@@ -218,12 +223,45 @@ impl Pass {
     }
 }
 
+/// Where a plane of `plane` pixels goes in a target of `size`, as (x0, y0,
+/// x1, y1) parts of it: all of it, unless its shape differs from the
+/// target's by more than 1%; then centred at its own shape, the bars left
+/// as the planes under it have them (a 16:9 interface over a 21:9 picture
+/// between two bars, over a 16:10 one between a bar above and one below).
+/// Also where the menus' mouse finds the interface (`larp_hle::settings`
+/// `ui_rect`).
+pub fn place(plane: [u64; 2], size: [f32; 2]) -> [f32; 4] {
+    let (pw, ph) = (plane[0] as f64, plane[1] as f64);
+    let (w, h) = (f64::from(size[0]), f64::from(size[1]));
+    if pw <= 0.0 || ph <= 0.0 || w <= 0.0 || h <= 0.0 {
+        return [0.0, 0.0, 1.0, 1.0];
+    }
+    let ratio = (pw / ph) / (w / h);
+    if (ratio - 1.0).abs() <= 0.01 {
+        [0.0, 0.0, 1.0, 1.0]
+    } else if ratio < 1.0 {
+        let x = ((1.0 - ratio) / 2.0) as f32;
+        [x, 0.0, 1.0 - x, 1.0]
+    } else {
+        let y = ((1.0 - 1.0 / ratio) / 2.0) as f32;
+        [0.0, y, 1.0, 1.0 - y]
+    }
+}
+
+/// Whether a plane of `plane` pixels is centred in a target of `size`
+/// rather than covering it ([`place`]).
+pub(crate) fn centred(plane: [u32; 2], size: [u32; 2]) -> bool {
+    place([u64::from(plane[0]), u64::from(plane[1])], [size[0] as f32, size[1] as f32]) != [0.0, 0.0, 1.0, 1.0]
+}
+
 /// Records into `list`, a list of the layer's own, the draw of `plane`
 /// over all of `back`: `back` a render target of `size` and `format`,
 /// `plane` readable by pixel shaders and viewed as `viewed`; blended over
-/// what `back` holds (`blend`) or in place of it. The draw sets the list's
-/// descriptor heap, root signature, pipeline, target, viewport, scissor
-/// and topology and puts none of them back. False if nothing was drawn.
+/// what `back` holds (`blend`) or in place of it. A blended plane of
+/// another shape than `back` is drawn centred at its own ([`place`]). The
+/// draw sets the list's descriptor heap, root signature, pipeline, target,
+/// viewport, scissor and topology and puts none of them back. False if
+/// nothing was drawn.
 pub(crate) fn record(
     host: &crate::host::Host,
     list: &ID3D12GraphicsCommandList,
@@ -248,6 +286,14 @@ pub(crate) fn record(
     let cpu = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + (slot * pass.step) as usize };
     let gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) };
     let target = host.rtv(0, Some(back), None);
+    let (w, h) = (size[0] as f32, size[1] as f32);
+    let [x0, y0, x1, y1] = if blend {
+        // SAFETY: a live resource.
+        let d = unsafe { plane.GetDesc() };
+        place([d.Width, u64::from(d.Height)], [w, h])
+    } else {
+        [0.0, 0.0, 1.0, 1.0]
+    };
     // SAFETY: an open list; a slot of our heap; live resources and objects
     // (the pass's own live as long as the process).
     unsafe {
@@ -259,10 +305,10 @@ pub(crate) fn record(
         list.SetGraphicsRootDescriptorTable(0, gpu);
         list.OMSetRenderTargets(1, Some(&target), false, None);
         list.RSSetViewports(&[D3D12_VIEWPORT {
-            TopLeftX: 0.0,
-            TopLeftY: 0.0,
-            Width: size[0] as f32,
-            Height: size[1] as f32,
+            TopLeftX: x0 * w,
+            TopLeftY: y0 * h,
+            Width: (x1 - x0) * w,
+            Height: (y1 - y0) * h,
             MinDepth: 0.0,
             MaxDepth: 1.0,
         }]);
@@ -276,6 +322,8 @@ pub(crate) fn record(
 /// Fused single-pass composite of `base` (stretched) + premultiplied `overlay`
 /// into `back`, avoiding a second full-screen read-modify-write pass on 4K
 /// swap chains when scaling a lower-resolution game frame with a UI plane.
+/// False (nothing drawn) for an `overlay` of another shape than `back`,
+/// which [`record`] draws centred at its own.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn record_composite(
     host: &crate::host::Host,
@@ -288,6 +336,11 @@ pub(crate) fn record_composite(
     overlay: &ID3D12Resource,
     overlay_viewed: DXGI_FORMAT,
 ) -> bool {
+    // SAFETY: a live resource.
+    let d = unsafe { overlay.GetDesc() };
+    if centred([d.Width as u32, d.Height], size) {
+        return false;
+    }
     let Some(pass) = pass(&host.device) else { return false };
     let Some(pipeline) = pass.pipeline(&host.device, format, 2) else { return false };
     let slot = (pass.next.fetch_add(1, Ordering::Relaxed) % (VIEWS / 2)) * 2;
@@ -329,4 +382,30 @@ pub(crate) fn record_composite(
         list.DrawInstanced(3, 1, 0, 0);
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{centred, place};
+
+    #[test]
+    fn a_16_9_plane_covers_a_16_9_picture_and_is_centred_in_another_shape() {
+        for size in [[3840.0, 2160.0], [2560.0, 1440.0], [1920.0, 1080.0], [1664.0, 936.0], [1280.0, 720.0]] {
+            assert_eq!(place([3840, 2160], size), [0.0, 0.0, 1.0, 1.0]);
+        }
+        // 21:9 and 32:9: between two bars.
+        let [x0, y0, x1, y1] = place([3840, 2160], [3440.0, 1440.0]);
+        assert!((x0 - 0.1279).abs() < 0.001 && y0 == 0.0 && (x1 - 0.8721).abs() < 0.001 && y1 == 1.0);
+        let [x0, _, x1, _] = place([3840, 2160], [5120.0, 1440.0]);
+        assert!((x0 - 0.25).abs() < 0.001 && (x1 - 0.75).abs() < 0.001);
+        // 16:10: a bar above and one below, 1440 of 1600 rows (or 1080 of 1200) shown.
+        let [x0, y0, x1, y1] = place([3840, 2160], [2560.0, 1600.0]);
+        assert!(x0 == 0.0 && x1 == 1.0 && ((y1 - y0) * 1600.0 - 1440.0).abs() < 0.5 && (y0 - 0.05).abs() < 0.001);
+        let [_, y0, _, y1] = place([3840, 2160], [1920.0, 1200.0]);
+        assert!(((y1 - y0) * 1200.0 - 1080.0).abs() < 0.5);
+        assert!(centred([3840, 2160], [3440, 1440]));
+        assert!(centred([3840, 2160], [2560, 1600]));
+        assert!(!centred([3840, 2160], [2560, 1440]));
+        assert!(!centred([0, 0], [2560, 1600]));
+    }
 }

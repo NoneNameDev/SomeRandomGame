@@ -713,14 +713,19 @@ pub fn locked(lock: Lock) {
     entry.openers += 1;
 }
 
+/// The registered buffer object of `crate::bufobj` that `lock` is on,
+/// whether it is still in the class or has already left it.
+fn lock_object_any(lock: &Lock) -> Option<std::sync::Arc<crate::bufobj::Object>> {
+    lock.resource
+        .and_then(|resource| crate::bufobj::at(resource.memory))
+        .or_else(|| crate::bufobj::holding(lock.ptr))
+}
+
 /// The buffer object of `crate::bufobj`'s class that `lock` is on: the
 /// object at the lock's resource's memory, else the one holding its
 /// pointer.
 fn lock_object(lock: &Lock) -> Option<std::sync::Arc<crate::bufobj::Object>> {
-    let object = lock
-        .resource
-        .and_then(|resource| crate::bufobj::at(resource.memory))
-        .or_else(|| crate::bufobj::holding(lock.ptr))?;
+    let object = lock_object_any(lock)?;
     object.in_class().then_some(object)
 }
 
@@ -756,21 +761,36 @@ pub fn unlocking(lock: Lock) {
         crate::copyback::readbacks::closing(&rb);
         return;
     }
-    // A buffer object of `crate::bufobj`: the whole object goes up from
-    // title memory, whether the lock's opening was seen or not; before its
-    // first use nothing does.
-    if lock.mode != 1
-        && let Some(object) = lock_object(&lock)
-    {
-        crate::bufobj::lock_closing(&object);
-        let how = crate::shadow::object_written(&object);
-        crate::bufobj::closed(&object, how);
+    // A read lock never opens an entry in `OPEN` nor a lock on an object
+    // (`locked` returns early for it), so its unlock must not close a
+    // write lock open at the same pointer.
+    if lock.mode == 1 {
         return;
     }
-    let Some(resource) = lock.resource else { return };
-    if !crate::regions::meets_wc_heap(lock.ptr, lock.size) {
+    // A buffer object of `crate::bufobj`: in the class, the whole object
+    // goes up from title memory, whether the lock's opening was seen or
+    // not; before its first use nothing does. One that left the class
+    // while a write lock on it was open still has that lock closed, so
+    // `Object::lock_open` does not stay true for good; an unlock with no
+    // such lock open belongs to a lock opened after it left, in `OPEN`.
+    if let Some(object) = lock_object_any(&lock) {
+        if object.in_class() {
+            crate::bufobj::lock_closing(&object);
+            let how = crate::shadow::object_written(&object);
+            crate::bufobj::closed(&object, how);
+            return;
+        }
+        if crate::bufobj::lock_closing_left(&object) {
+            return;
+        }
+    }
+    // `locked` ignores a range that overflows; so does its unlock.
+    if lock.ptr.checked_add(lock.size).is_none() || !crate::regions::meets_wc_heap(lock.ptr, lock.size) {
         return;
     }
+    // `OPEN` is balanced before a resource is asked for: `locked` opens an
+    // entry for a null resource too, and leaving it open would keep every
+    // later lock at the pointer from making its range final.
     let seen = {
         let mut open = open();
         match open.get_mut(&lock.ptr) {
@@ -785,9 +805,10 @@ pub fn unlocking(lock: Lock) {
             }
         }
     };
+    let Some(resource) = lock.resource else { return };
     // A taken buffer: no final range; the whole buffer goes up from title
     // memory to its copy ahead of the next submission.
-    if seen.is_some() && lock.mode != 1 && is_taken(&resource) {
+    if seen.is_some() && is_taken(&resource) {
         let now = crate::shadow::taken_written(resource.memory as u64);
         if registry_on()
             && let Some(b) = registry().get_mut(&resource.memory)
@@ -1561,5 +1582,179 @@ pub(crate) mod check {
             CHANGED.load(Relaxed),
             UNREADABLE.load(Relaxed),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Whether the byte at `at` lies in a final range of the heap's.
+    /// (`crate::finals::touches` only says whether it may: its span is
+    /// never narrowed.)
+    fn is_final(at: usize) -> bool {
+        crate::finals::in_class(Class::WcHeap, at)
+    }
+
+    #[test]
+    fn read_unlock_preserves_open_write_lock_and_finalization() {
+        const BASE: usize = 0x7000_1000_0000;
+        const LEN: usize = 0x1000;
+        // A write-combined heap reservation as `crate::regions` takes one.
+        crate::regions::reserved(BASE, LEN, 0x2000_3000, 0x283, 0x2404, false);
+
+        let resource = Resource {
+            mem_flags: 4, // owned in the write-combined heap, not a texture
+            bind: 0,
+            memory: BASE,
+            len: LEN,
+        };
+        let write_lock = Lock { ptr: BASE, size: 256, mode: 2, resource: Some(resource) };
+        let read_lock = Lock { ptr: BASE, size: 256, mode: 1, resource: Some(resource) };
+
+        // A read lock and its unlock alone leave `OPEN` and the finals be.
+        locked(read_lock);
+        assert!(!open().contains_key(&BASE));
+        unlocking(read_lock);
+        assert!(!open().contains_key(&BASE));
+        assert!(!is_final(BASE));
+
+        // A read lock and unlock over an open write lock leave its entry.
+        locked(write_lock);
+        assert_eq!(open().get(&BASE).map(|e| e.openers), Some(1));
+
+        locked(read_lock);
+        unlocking(read_lock);
+        assert_eq!(open().get(&BASE).map(|e| e.openers), Some(1));
+        assert!(!is_final(BASE));
+
+        // The write lock's own unlock finds its entry and makes the range
+        // final.
+        unlocking(write_lock);
+        assert!(!open().contains_key(&BASE));
+        assert!(is_final(BASE));
+
+        // Nested write locks stay balanced across a read unlock between.
+        locked(write_lock);
+        locked(write_lock);
+        assert_eq!(open().get(&BASE).map(|e| e.openers), Some(2));
+        unlocking(read_lock);
+        assert_eq!(open().get(&BASE).map(|e| e.openers), Some(2));
+        unlocking(write_lock);
+        assert_eq!(open().get(&BASE).map(|e| e.openers), Some(1));
+        assert!(!is_final(BASE));
+        unlocking(write_lock);
+        assert!(!open().contains_key(&BASE));
+        assert!(is_final(BASE));
+
+        crate::finals::end(BASE, BASE + LEN, Ended::BufferReleased);
+    }
+
+    #[test]
+    fn null_resource_write_unlock_balances_open_entry_so_later_locks_finalize() {
+        const BASE: usize = 0x7000_2000_0000;
+        const LEN: usize = 0x1000;
+        crate::regions::reserved(BASE, LEN, 0x2000_3000, 0x283, 0x2404, false);
+
+        let null_res_write = Lock { ptr: BASE, size: 256, mode: 2, resource: None };
+        let resource = Resource {
+            mem_flags: 4,
+            bind: 0,
+            memory: BASE,
+            len: LEN,
+        };
+        let write_lock = Lock { ptr: BASE, size: 256, mode: 2, resource: Some(resource) };
+
+        // A write lock on a null resource and its unlock leave no entry.
+        locked(null_res_write);
+        assert_eq!(open().get(&BASE).map(|e| e.openers), Some(1));
+        unlocking(null_res_write);
+        assert!(!open().contains_key(&BASE));
+
+        // An unlock of an overflowing size (which `locked` ignores) leaves
+        // an open write lock at the pointer be.
+        locked(write_lock);
+        assert_eq!(open().get(&BASE).map(|e| e.openers), Some(1));
+        unlocking(Lock { ptr: BASE, size: usize::MAX, mode: 2, resource: Some(resource) });
+        assert_eq!(open().get(&BASE).map(|e| e.openers), Some(1));
+
+        // The real unlock closes the last opener and makes the range final.
+        unlocking(write_lock);
+        assert!(!open().contains_key(&BASE));
+        assert!(is_final(BASE));
+
+        crate::finals::end(BASE, BASE + LEN, Ended::BufferReleased);
+    }
+
+    #[test]
+    fn unlocking_bufobj_after_leaving_class_balances_open_locks_and_preserves_post_leave_locks() {
+        const BASE: usize = 0x7000_3000_0000;
+        const LEN: usize = 0x1000;
+        crate::regions::reserved(BASE, LEN, 0x2000_3000, 0x283, 0x2404, false);
+
+        let resource = Resource {
+            mem_flags: 4,
+            bind: 0,
+            memory: BASE,
+            len: 0x400,
+        };
+        let object = crate::bufobj::Object::new(BASE, 0x400, 0, 4, crate::bufobj::Heap::WcHeap, false, false);
+        let _ = crate::bufobj::created(&object);
+
+        let write_lock = Lock { ptr: BASE, size: 256, mode: 2, resource: Some(resource) };
+        let read_lock = Lock { ptr: BASE, size: 256, mode: 1, resource: Some(resource) };
+
+        // A write lock opened while the object is in the class; a read lock
+        // takes it out of the class before the write lock closes.
+        locked(write_lock);
+        assert!(object.in_class());
+        assert!(object.lock_open());
+        assert!(!open().contains_key(&BASE));
+
+        locked(read_lock);
+        assert!(!object.in_class());
+        assert!(object.lock_open());
+        unlocking(read_lock);
+        assert!(object.lock_open());
+
+        // The write lock's unlock still closes it on the object.
+        unlocking(write_lock);
+        assert!(!object.lock_open());
+        assert!(!open().contains_key(&BASE));
+
+        // A lock opened before the object left and one after stay apart:
+        // the first unlock closes the object's lock and makes nothing final
+        // while the later one, in `OPEN`, is open.
+        const BASE2: usize = BASE + 0x400;
+        let resource2 = Resource {
+            mem_flags: 4,
+            bind: 0,
+            memory: BASE2,
+            len: 0x400,
+        };
+        let object2 = crate::bufobj::Object::new(BASE2, 0x400, 0, 4, crate::bufobj::Heap::WcHeap, false, false);
+        let _ = crate::bufobj::created(&object2);
+        let write_lock2 = Lock { ptr: BASE2, size: 256, mode: 2, resource: Some(resource2) };
+
+        locked(write_lock2);
+        assert!(object2.lock_open());
+        object2.leave(crate::bufobj::Leave::CopyDest);
+        assert!(!object2.in_class());
+
+        locked(write_lock2);
+        assert_eq!(open().get(&BASE2).map(|e| e.openers), Some(1));
+
+        unlocking(write_lock2);
+        assert!(!object2.lock_open());
+        assert_eq!(open().get(&BASE2).map(|e| e.openers), Some(1));
+        assert!(!is_final(BASE2));
+
+        unlocking(write_lock2);
+        assert!(!open().contains_key(&BASE2));
+        assert!(is_final(BASE2));
+
+        let _ = crate::bufobj::released(BASE);
+        let _ = crate::bufobj::released(BASE2);
+        crate::finals::end(BASE, BASE + LEN, Ended::BufferReleased);
     }
 }

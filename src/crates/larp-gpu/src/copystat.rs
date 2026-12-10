@@ -436,12 +436,19 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
     }
 
     unsafe fn realloc(&self, at: *mut u8, layout: std::alloc::Layout, size: usize) -> *mut u8 {
+        // The old block's entry goes while `at` is still ours: once the
+        // system's realloc moves the block, another thread may be given
+        // `at` and note its own big block there, which a later removal by
+        // address would take instead.
+        big(at, layout.size(), false);
         // SAFETY: the caller's contract, passed on.
         let moved = unsafe { std::alloc::System.realloc(at, layout, size) };
-        if !moved.is_null() {
+        if moved.is_null() {
+            // Not moved: the block stays where it was.
+            big(at, layout.size(), true);
+        } else {
             own(layout.size(), false);
             own(size, true);
-            big(at, layout.size(), false);
             big(moved, size, true);
         }
         moved

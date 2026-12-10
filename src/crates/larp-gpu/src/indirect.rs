@@ -23,7 +23,9 @@
 //! tail slots. Each list has a budget (2^27 vertex instances or threads,
 //! groups counted as 64 threads, mesh groups as 128): active records past it
 //! run empty, saturating without 32-bit wraparound so a list of thousands of
-//! garbage records cannot run for seconds either.
+//! garbage records cannot run for seconds either. Records the title never
+//! wrote (2^23 vertices an instance or more, mesh dispatches past 65,535
+//! groups) run empty and charge nothing (`unfilled_empty`).
 //!
 //! shortcut: the bounds (2^24 vertices, 2^26 vertex instances, 65,535
 //! groups per dimension and 2^20 per dispatch, one-dimensional mesh
@@ -31,7 +33,7 @@
 //! the title needs more.
 
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
-use windows::Win32::Graphics::Direct3D::ID3DBlob;
+use windows::Win32::Graphics::Direct3D::{D3D_SHADER_MACRO, ID3DBlob};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::s;
 
@@ -61,6 +63,13 @@ RWStructuredBuffer<uint> dst_args : register(u0);
 // records run empty.
 RWStructuredBuffer<uint> budget : register(u1);
 static const uint BUDGET = 1u << 27;
+// UNFILLED (the compiler's define, `unfilled_empty`): records the title
+// never wrote run empty. 0: they are clamped as before.
+#ifndef UNFILLED
+#define UNFILLED 1
+#endif
+// The vertices or indices an instance from which a draw record runs empty.
+static const uint MOST_DRAW = 1u << 23;
 // Groups of one dispatch; more run empty.
 static const uint GROUPS = 1u << 20;
 static const uint SPLIT = 2;
@@ -117,6 +126,13 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     if (active && rkind <= 1) {
         // Draws: vertex or index count, then instances.
         uint2 want = uint2(src_args[src_at], src_args[src_at + 1u]);
+        // A record of MOST_DRAW vertices or indices an instance, or more, is
+        // no draw of the title's (a slot it has not filled): it runs empty
+        // and charges nothing (a window checker found 90 records of 2^24
+        // vertices in one list). The clamp below then changes nothing.
+        if (UNFILLED != 0 && want.x >= MOST_DRAW) {
+            want = uint2(0, 0);
+        }
         uint count = min(want.x, 1u << 24);
         uint instances = min(want.y, (1u << 26) / max(count, 1u));
         cost = count * instances;
@@ -138,6 +154,13 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     } else if (active) {
         // Mesh dispatches: the console's are one-dimensional.
         uint3 g = uint3(src_args[src_at], src_args[src_at + 1u], src_args[src_at + 2u]);
+        // A record over the most a dispatch runs is a slot the title has
+        // not filled (all ones): empty, and not counted as asked either.
+        // As 65,535 groups, its meshlets would read through the garbage
+        // beside it, past every buffer.
+        if (UNFILLED != 0 && g.x > 65535u) {
+            g = uint3(0, 0, 0);
+        }
         asked = g.x;
         g = uint3(min(g.x, 65535u), min(g.y, 1u), min(g.z, 1u));
         cost = g.x * g.y * g.z * 128u;
@@ -288,17 +311,48 @@ fn make_for(device: &ID3D12Device) -> windows::core::Result<Clamp> {
     make_from(device, SOURCE)
 }
 
+/// `LARP_INDIRECT_UNFILLED` (on unless `=0`): records the title never wrote
+/// (all ones, or what the memory held) run empty instead of clamped: a draw
+/// of 2^23 vertices or indices an instance or more draws nothing and
+/// charges nothing to the budget (a window checker in a sibling fork found
+/// 90 records of 2^24 vertices in one list, each clamped to 2^24 and run),
+/// and a mesh dispatch of more than 65,535 groups runs none and is not
+/// counted as asked (clamped, its 65,535 groups read the garbage beside
+/// it). `=0`: the clamps as before (2^24 vertices, 65,535 groups). The
+/// shader's `UNFILLED` define, read once for its one compile.
+fn unfilled_empty() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_INDIRECT_UNFILLED").map_or(true, |v| v.trim() != "0");
+        if on {
+            tracing::info!("argument clamp: records the title never wrote run empty (LARP_INDIRECT_UNFILLED=0 clamps them)");
+        } else {
+            tracing::info!("argument clamp: records the title never wrote are clamped, as before (LARP_INDIRECT_UNFILLED=0)");
+        }
+        on
+    })
+}
+
 /// The clamp compiled from `source`.
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
-    // SAFETY: the source and names live through the call; out pointers ours.
+    // The define list, ended by a null entry.
+    let defines = [
+        D3D_SHADER_MACRO {
+            Name: s!("UNFILLED"),
+            Definition: if unfilled_empty() { s!("1") } else { s!("0") },
+        },
+        D3D_SHADER_MACRO::default(),
+    ];
+    // SAFETY: the source, names and defines live through the call; out
+    // pointers ours.
     let compiled = unsafe {
         D3DCompile(
             source.as_ptr().cast(),
             source.len(),
             s!("clamp"),
-            None,
+            Some(defines.as_ptr()),
             None,
             s!("main"),
             s!("cs_5_1"),
@@ -586,6 +640,8 @@ pub(crate) fn record_check(list: &HostList, (src, src_offset): (&ID3D12Resource,
         l.SetComputeRootShaderResourceView(2, src_gpu);
         // Not written in the check mode.
         l.SetComputeRootUnorderedAccessView(3, budget);
+        crate::cardzones::note_work(windows::core::Interface::as_raw(l) as usize, true);
+        crate::cardzones::note(crate::cardzones::LAYER_DISPATCHES, 1);
         l.Dispatch(1, 1, 1);
     }
     true
@@ -716,6 +772,8 @@ fn record_passes(c: &Clamp, l: &ID3D12GraphicsCommandList, budget: u64, passes: 
             l.SetComputeRootShaderResourceView(1, src_gpu);
             l.SetComputeRootShaderResourceView(2, count_gpu);
             l.SetComputeRootUnorderedAccessView(3, dst_gpu);
+            crate::cardzones::note_work(windows::core::Interface::as_raw(l) as usize, true);
+            crate::cardzones::note(crate::cardzones::LAYER_DISPATCHES, 1);
             l.Dispatch(records.div_ceil(64), 1, 1);
         }
     }

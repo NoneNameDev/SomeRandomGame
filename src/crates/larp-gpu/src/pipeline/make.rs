@@ -968,6 +968,41 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     p
 }
 
+/// Every pipeline the list of earlier runs names (`super::created`), given to `each` as what
+/// its host pipeline is made from: its shaders (the shared containers) and its graphics state,
+/// and whether its quad mask variant is made with it (it draws to a target set a variant was
+/// drawn with, [`listed`]). The creations listed, the target sets with a variant, and the
+/// creations left out because the store has no container for one of their shaders.
+///
+/// What a start queues ([`listed`]) and what the offline preparation makes (`super::prepare`)
+/// are both read here, so the two name the same pipelines.
+pub(super) fn each_listed(mut each: impl FnMut(Vec<Arc<Shader>>, Option<Box<GraphicsState>>, bool)) -> [u64; 3] {
+    let list = super::created::list();
+    let containers = super::created::containers();
+    let with_variant = super::created::quads();
+    let target_sets: HashSet<String> = list
+        .iter()
+        .filter(|listed| with_variant.contains(&listed.key()))
+        .filter_map(|listed| Some(listed.graphics()?.target_set()))
+        .collect();
+    let mut without_shader = 0u64;
+    for listed in &list {
+        let shaders: Option<Vec<Arc<Shader>>> = listed
+            .shaders
+            .iter()
+            .map(|(stage, hash)| containers.get(hash).map(|container| super::shader(stage, container)))
+            .collect();
+        let Some(shaders) = shaders else {
+            without_shader += 1;
+            continue;
+        };
+        let graphics = listed.graphics();
+        let variant = graphics.as_ref().is_some_and(|g| target_sets.contains(&g.target_set()));
+        each(shaders, graphics, variant);
+    }
+    [list.len() as u64, target_sets.len() as u64, without_shader]
+}
+
 /// Queues every pipeline the list of earlier runs names
 /// (`super::created`), on a thread of its own, and starts the progress
 /// ([`progress`]). The title creates its first pipelines in its first
@@ -988,27 +1023,8 @@ fn listed() {
     HOLD.store(true, Ordering::Relaxed);
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
         let began = Instant::now();
-        let list = super::created::list();
-        let containers = super::created::containers();
-        let with_variant = super::created::quads();
-        let target_sets: HashSet<String> = list
-            .iter()
-            .filter(|listed| with_variant.contains(&listed.key()))
-            .filter_map(|listed| Some(listed.graphics()?.target_set()))
-            .collect();
-        let [mut queued, mut variants, mut without_shader] = [0u64; 3];
-        for listed in &list {
-            let shaders: Option<Vec<Arc<Shader>>> = listed
-                .shaders
-                .iter()
-                .map(|(stage, hash)| containers.get(hash).map(|container| super::shader(stage, container)))
-                .collect();
-            let Some(shaders) = shaders else {
-                without_shader += 1;
-                continue;
-            };
-            let graphics = listed.graphics();
-            let variant = graphics.as_ref().is_some_and(|g| target_sets.contains(&g.target_set()));
+        let [mut queued, mut variants] = [0u64; 2];
+        let [listed, target_sets, without_shader] = each_listed(|shaders, graphics, variant| {
             let p = shared(Pending::new(shaders, graphics));
             drawn::defer(&p);
             queue(&p);
@@ -1019,12 +1035,12 @@ fn listed() {
                 queue(&quad);
                 variants += 1;
             }
-        }
+        });
         tracing::info!(
-            listed = list.len(),
+            listed,
             queued,
             quad_mask_variants = variants,
-            their_target_sets = target_sets.len(),
+            their_target_sets = target_sets,
             without_a_stored_shader = without_shader,
             ms = began.elapsed().as_millis() as u64,
             "pipelines: those of the title's creations in earlier runs are queued"
@@ -1333,11 +1349,37 @@ fn next() -> Arc<Pending> {
 /// translation on the same threads, 2.06 times): 8 / 1.24 = 6.5 and
 /// 24 / 2.06 = 11.7 compiles' worth at once. Offline, 32 threads made the
 /// 83,579 listed pipelines anew in 253 s.
+///
+/// `LARP_PRELOAD_THREADS` sets another count ([`workers_asked`]): `low` (a
+/// quarter of the logical processors), `medium` (half), `high` (three
+/// quarters, 2 to 24: the count without it), `max` (all, 2 to 32) or a
+/// number (1 to 32). Unset, or a value that is none of these: three
+/// quarters, as it was.
 fn worker_count() -> usize {
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let workers = (logical * 3 / 4).clamp(2, 24);
+    let asked = std::env::var("LARP_PRELOAD_THREADS").ok();
+    let workers = match workers_asked(asked.as_deref(), logical) {
+        Some(workers) => {
+            tracing::info!(workers, logical, "host pipeline workers: the count asked for (LARP_PRELOAD_THREADS)");
+            workers
+        }
+        None => (logical * 3 / 4).clamp(2, 24),
+    };
     tracing::info!(workers, "host pipeline workers: started");
     workers
+}
+
+/// The worker count `LARP_PRELOAD_THREADS` asks for on a PC of `logical`
+/// processors ([`worker_count`]); `None`: unset or not a count, so the
+/// count is the usual one.
+fn workers_asked(value: Option<&str>, logical: usize) -> Option<usize> {
+    match value?.trim().to_ascii_lowercase().as_str() {
+        "low" => Some((logical / 4).max(1)),
+        "medium" => Some((logical / 2).max(2)),
+        "high" => Some((logical * 3 / 4).clamp(2, 24)),
+        "max" => Some(logical.clamp(2, 32)),
+        n => n.parse::<usize>().ok().map(|n| n.clamp(1, 32)),
+    }
 }
 
 /// Starts the workers ([`worker_count`]) on first use.
@@ -1417,5 +1459,38 @@ fn say_drained() {
                 super::TRANSLATION_NS[1].load(Ordering::Relaxed) / 1_000_000_000,
             "host pipelines: all made"
         );
+    }
+}
+
+#[cfg(test)]
+mod worker_count_tests {
+    use super::workers_asked;
+
+    #[test]
+    fn preload_threads_names_and_numbers_set_the_count_and_anything_else_leaves_it() {
+        // Unset or unreadable: the usual count.
+        assert_eq!(workers_asked(None, 16), None);
+        assert_eq!(workers_asked(Some(""), 16), None);
+        assert_eq!(workers_asked(Some("lots"), 16), None);
+        assert_eq!(workers_asked(Some("-1"), 16), None);
+        // By name, on 16 logical processors.
+        assert_eq!(workers_asked(Some("low"), 16), Some(4));
+        assert_eq!(workers_asked(Some("medium"), 16), Some(8));
+        assert_eq!(workers_asked(Some("high"), 16), Some(12));
+        assert_eq!(workers_asked(Some("max"), 16), Some(16));
+        assert_eq!(workers_asked(Some(" MAX "), 16), Some(16));
+        // `high` is the count without the variable.
+        for logical in [1usize, 2, 4, 6, 8, 12, 16, 24, 32, 64] {
+            assert_eq!(workers_asked(Some("high"), logical), Some((logical * 3 / 4).clamp(2, 24)));
+        }
+        // The names' floors and ceilings.
+        assert_eq!(workers_asked(Some("low"), 2), Some(1));
+        assert_eq!(workers_asked(Some("medium"), 2), Some(2));
+        assert_eq!(workers_asked(Some("max"), 1), Some(2));
+        assert_eq!(workers_asked(Some("max"), 64), Some(32));
+        // A number, 1 to 32.
+        assert_eq!(workers_asked(Some("6"), 16), Some(6));
+        assert_eq!(workers_asked(Some("0"), 16), Some(1));
+        assert_eq!(workers_asked(Some("1000"), 16), Some(32));
     }
 }

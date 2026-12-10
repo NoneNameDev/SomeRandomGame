@@ -28,7 +28,7 @@
 //! ahead of the next submission ([`closing`]).
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, RwLock};
 #[cfg(feature = "diagnostics")]
 use std::sync::Weak;
@@ -127,6 +127,75 @@ impl Readback {
         }
         Some(buffer)
     }
+
+    /// A landing begins writing its title memory (`seq` even to odd).
+    fn begin_land(&self) {
+        self.seq.fetch_add(1, Ordering::AcqRel);
+        std::sync::atomic::fence(Ordering::Release);
+    }
+
+    /// A landing ends: `hash` is what it left, and `seq` goes odd to even,
+    /// both under `hash`'s lock, so that no compare takes title bytes from
+    /// before the landing against the hash from after it.
+    fn finish_land(&self, hash: Option<[u8; 32]>) {
+        let mut slot = self.hash.lock().unwrap_or_else(|e| e.into_inner());
+        *slot = hash;
+        self.seq.fetch_add(1, Ordering::Release);
+    }
+
+    /// An upload left `hash` on the card: `seq` moves by 2, under `hash`'s
+    /// lock.
+    fn finish_upload(&self, hash: [u8; 32]) {
+        let mut slot = self.hash.lock().unwrap_or_else(|e| e.into_inner());
+        *slot = Some(hash);
+        self.seq.fetch_add(2, Ordering::Release);
+    }
+
+    /// `sample()` (title memory's hash) against the hash the layer last
+    /// left, judged only if `seq` was even and unchanged across both the
+    /// sample and the look at the hash (taken under its lock).
+    fn compare_seqlocked(&self, sample: impl FnOnce() -> Option<[u8; 32]>) -> Compared {
+        let seq = self.seq.load(Ordering::Acquire);
+        if seq % 2 != 0 {
+            return Compared::NotJudged;
+        }
+        let Some(now) = sample() else {
+            return Compared::NotJudged;
+        };
+        std::sync::atomic::fence(Ordering::Acquire);
+        let slot = self.hash.lock().unwrap_or_else(|e| e.into_inner());
+        if self.seq.load(Ordering::Acquire) != seq {
+            return Compared::NotJudged;
+        }
+        match *slot {
+            Some(want) if want == now => Compared::Equal(now, seq),
+            Some(_) => Compared::Different { now, seq, had_hash: true },
+            None => Compared::Different { now, seq, had_hash: false },
+        }
+    }
+}
+
+/// What [`Readback::compare_seqlocked`] found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Compared {
+    /// A landing or an upload ran meanwhile, or title memory could not be
+    /// read.
+    NotJudged,
+    /// Title memory's hash, the one last left, at this even `seq`.
+    Equal(
+        #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))] [u8; 32],
+        #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))] u64,
+    ),
+    /// Title memory's hash differs from the one last left (or none was
+    /// left), at an even `seq` nothing moved.
+    Different {
+        #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+        now: [u8; 32],
+        #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+        seq: u64,
+        #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+        had_hash: bool,
+    },
 }
 
 /// By start; they do not overlap.
@@ -494,7 +563,7 @@ pub(crate) fn land(backs: Vec<Back>) {
             continue;
         }
         let at = rb.start + back.from;
-        rb.seq.fetch_add(1, Relaxed);
+        rb.begin_land();
         crate::watch::our_write(at, len, || {
             // SAFETY: the mapped range read above.
             crate::host::write_mapped(at as *mut u8, unsafe { data.cast::<u8>().add(back.from) }, len);
@@ -503,8 +572,7 @@ pub(crate) fn land(backs: Vec<Back>) {
         unsafe { back.buffer.Unmap(0, None) };
         // The whole object as the layer leaves it: what a lock's close and
         // the check compare title memory with.
-        *rb.hash.lock().unwrap_or_else(|e| e.into_inner()) = title_hash(rb);
-        rb.seq.fetch_add(1, Relaxed);
+        rb.finish_land(title_hash(rb));
         rb.landed_sent.store(back.frame + 1, Relaxed);
         #[cfg(feature = "diagnostics")]
         rb.landings.fetch_add(1, Relaxed);
@@ -516,8 +584,7 @@ pub(crate) fn land(backs: Vec<Back>) {
 /// `bytes`, the object's title memory, went up to its card copy
 /// (`crate::shadow`'s uploads): what the layer left on the card.
 pub(crate) fn sent_up(rb: &Readback, bytes: &[u8]) {
-    *rb.hash.lock().unwrap_or_else(|e| e.into_inner()) = Some(*blake3::hash(bytes).as_bytes());
-    rb.seq.fetch_add(2, Relaxed);
+    rb.finish_upload(*blake3::hash(bytes).as_bytes());
 }
 
 // ----- The title's locks -----
@@ -574,15 +641,16 @@ pub(crate) fn locked(rb: &Readback, read: bool) {
 /// write, which goes up whole to the card ahead of the next submission.
 pub(crate) fn closing(rb: &Readback) {
     add(CLOSES, 1);
-    let seq = rb.seq.load(Relaxed);
-    let now = if seq % 2 == 0 { title_hash(rb) } else { None };
-    let Some(now) = now.filter(|_| rb.seq.load(Relaxed) == seq) else {
-        add(CLOSE_NOT_JUDGED, 1);
-        return;
-    };
-    if *rb.hash.lock().unwrap_or_else(|e| e.into_inner()) == Some(now) {
-        add(CLOSE_UNCHANGED, 1);
-        return;
+    match rb.compare_seqlocked(|| title_hash(rb)) {
+        Compared::NotJudged => {
+            add(CLOSE_NOT_JUDGED, 1);
+            return;
+        }
+        Compared::Equal(..) => {
+            add(CLOSE_UNCHANGED, 1);
+            return;
+        }
+        Compared::Different { .. } => {}
     }
     add(CPU_WRITES, 1);
     add(CPU_WRITE_BYTES, rb.len as u64);
@@ -608,11 +676,13 @@ fn check(rb: &Readback, nothing_in_air: bool, frame: u64) {
         return;
     }
     add(C_READS, 1);
-    let seq = rb.seq.load(Relaxed);
-    let have = if seq % 2 == 0 { title_hash(rb) } else { None };
-    let Some(have) = have.filter(|_| rb.seq.load(Relaxed) == seq) else {
-        add(C_NOT_HASHED, 1);
-        return;
+    let (have, seq, equal) = match rb.compare_seqlocked(|| title_hash(rb)) {
+        Compared::NotJudged => {
+            add(C_NOT_HASHED, 1);
+            return;
+        }
+        Compared::Equal(have, seq) => (have, seq, Some(true)),
+        Compared::Different { now, seq, had_hash } => (now, seq, had_hash.then_some(false)),
     };
     const VERIFY_EVERY: u64 = 8;
     let last = rb.verified.load(Relaxed);
@@ -621,10 +691,10 @@ fn check(rb: &Readback, nothing_in_air: bool, frame: u64) {
         *rb.verify.lock().unwrap_or_else(|e| e.into_inner()) = Some((have, seq, rb.sent.load(Relaxed)));
         VERIFY_WAITING.store(true, Relaxed);
     }
-    match *rb.hash.lock().unwrap_or_else(|e| e.into_inner()) {
+    match equal {
         None => add(C_NOT_HASHED, 1),
-        Some(want) if want == have => add(C_EQUAL, 1),
-        Some(_) => {
+        Some(true) => add(C_EQUAL, 1),
+        Some(false) => {
             add(C_DIFFERENT, 1);
             if !rb.said.swap(true, Relaxed) {
                 tracing::debug!(
@@ -643,7 +713,7 @@ fn check(rb: &Readback, nothing_in_air: bool, frame: u64) {
 #[cfg(feature = "diagnostics")]
 fn verify(back: &Back, (hash, seq, sent): ([u8; 32], u64, u64)) {
     let rb = &back.rb;
-    if !rb.alive.load(Relaxed) || rb.seq.load(Relaxed) != seq || rb.sent.load(Relaxed) != sent {
+    if !rb.alive.load(Relaxed) || rb.seq.load(Ordering::Acquire) != seq || rb.sent.load(Relaxed) != sent {
         add(VERIFY_SKIPPED, 1);
         return;
     }
@@ -818,4 +888,146 @@ pub(super) fn report(frames: f64) {
         ever[VERIFY_EQUAL] + ever[VERIFY_DIFFERENT],
         ever[VERIFY_DIFFERENT],
     );
+}
+
+#[cfg(test)]
+mod seqlock_tests {
+    use super::*;
+
+    fn test_readback(buf: &[u8]) -> Arc<Readback> {
+        Arc::new(Readback {
+            start: buf.as_ptr() as usize,
+            len: buf.len(),
+            #[cfg(feature = "diagnostics")]
+            coherent: true,
+            alive: AtomicBool::new(true),
+            #[cfg(feature = "diagnostics")]
+            copy: Mutex::new(Weak::new()),
+            buffers: Mutex::default(),
+            in_air: Mutex::default(),
+            landed_sent: AtomicU64::new(0),
+            sent: AtomicU64::new(0),
+            seq: AtomicU64::new(0),
+            hash: Mutex::new(Some(*blake3::hash(buf).as_bytes())),
+            #[cfg(feature = "diagnostics")]
+            landings: AtomicU64::new(0),
+            #[cfg(feature = "diagnostics")]
+            reads: [const { AtomicU64::new(0) }; FOUND],
+            #[cfg(feature = "diagnostics")]
+            cpu_writes: AtomicU64::new(0),
+            #[cfg(feature = "diagnostics")]
+            verify: Mutex::new(None),
+            #[cfg(feature = "diagnostics")]
+            verified: AtomicU64::new(0),
+            #[cfg(feature = "diagnostics")]
+            checked: AtomicU64::new(0),
+            #[cfg(feature = "diagnostics")]
+            said: AtomicBool::new(false),
+        })
+    }
+
+    #[test]
+    fn seqlock_detects_cpu_write_and_rejects_mid_check_landing() {
+        let mut buf = vec![0x11u8; 4096];
+        let rb = test_readback(&buf);
+
+        let hash_initial = *blake3::hash(&buf).as_bytes();
+        assert_eq!(rb.compare_seqlocked(|| Some(*blake3::hash(&buf).as_bytes())), Compared::Equal(hash_initial, 0));
+
+        // A landing under way (odd `seq`): not judged.
+        rb.begin_land();
+        assert_eq!(rb.compare_seqlocked(|| Some(*blake3::hash(&buf).as_bytes())), Compared::NotJudged);
+        buf.fill(0x22);
+        let hash_22 = *blake3::hash(&buf).as_bytes();
+        rb.finish_land(Some(hash_22));
+        assert_eq!(rb.compare_seqlocked(|| Some(*blake3::hash(&buf).as_bytes())), Compared::Equal(hash_22, 2));
+
+        // A landing that ends between the sample and the look at the hash:
+        // not judged, not a CPU write.
+        let mut next_buf = vec![0x33u8; 4096];
+        let hash_33 = *blake3::hash(&next_buf).as_bytes();
+        let res = rb.compare_seqlocked(|| {
+            let sampled = *blake3::hash(&buf).as_bytes();
+            rb.begin_land();
+            rb.finish_land(Some(hash_33));
+            Some(sampled)
+        });
+        assert_eq!(res, Compared::NotJudged);
+
+        // A CPU write after the landing: different.
+        next_buf[0] ^= 0xFF;
+        let hash_cpu = *blake3::hash(&next_buf).as_bytes();
+        assert_eq!(
+            rb.compare_seqlocked(|| Some(hash_cpu)),
+            Compared::Different { now: hash_cpu, seq: 4, had_hash: true }
+        );
+    }
+
+    #[test]
+    fn seqlock_concurrent_land_and_upload_never_produce_false_different() {
+        use std::sync::atomic::{AtomicU8, AtomicUsize};
+
+        const LEN: usize = 256;
+        let storage: Arc<Vec<AtomicU8>> = Arc::new((0..LEN).map(|_| AtomicU8::new(0)).collect());
+        let init = vec![0u8; LEN];
+        let rb = test_readback(&init);
+        let done = Arc::new(AtomicBool::new(false));
+        let equal_count = Arc::new(AtomicUsize::new(0));
+        let not_judged_count = Arc::new(AtomicUsize::new(0));
+        let false_diff_count = Arc::new(AtomicUsize::new(0));
+
+        let readers: Vec<_> = (0..2)
+            .map(|_| {
+                let storage = storage.clone();
+                let rb = rb.clone();
+                let done = done.clone();
+                let equal_count = equal_count.clone();
+                let not_judged_count = not_judged_count.clone();
+                let false_diff_count = false_diff_count.clone();
+                std::thread::spawn(move || {
+                    let mut local = [0u8; LEN];
+                    while !done.load(Ordering::Acquire) {
+                        let outcome = rb.compare_seqlocked(|| {
+                            for (dst, src) in local.iter_mut().zip(storage.iter()) {
+                                *dst = src.load(Relaxed);
+                            }
+                            Some(*blake3::hash(&local).as_bytes())
+                        });
+                        match outcome {
+                            Compared::Equal(..) => equal_count.fetch_add(1, Relaxed),
+                            Compared::NotJudged => not_judged_count.fetch_add(1, Relaxed),
+                            Compared::Different { .. } => false_diff_count.fetch_add(1, Relaxed),
+                        };
+                    }
+                })
+            })
+            .collect();
+
+        let mut scratch = [0u8; LEN];
+        for step in 1u32..=20_000 {
+            let byte = (step & 0xFF) as u8;
+            scratch.fill(byte);
+            let hash = *blake3::hash(&scratch).as_bytes();
+            rb.begin_land();
+            for dst in storage.iter() {
+                dst.store(byte, Relaxed);
+            }
+            rb.finish_land(Some(hash));
+            if step % 16 == 0 {
+                rb.finish_upload(hash);
+            }
+        }
+
+        done.store(true, Ordering::Release);
+        for r in readers {
+            r.join().unwrap();
+        }
+        assert_eq!(
+            false_diff_count.load(Relaxed),
+            0,
+            "landings and uploads under way never show as CPU writes (equal={}, not judged={})",
+            equal_count.load(Relaxed),
+            not_judged_count.load(Relaxed)
+        );
+    }
 }

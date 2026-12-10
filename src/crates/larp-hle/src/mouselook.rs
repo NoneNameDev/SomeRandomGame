@@ -309,6 +309,7 @@ fn raw_input(lparam: isize) {
     if mouse.usFlags & MOUSE_MOVE_ABSOLUTE as u16 == 0 {
         RAW_DX.fetch_add(mouse.lLastX, Ordering::Relaxed);
         RAW_DY.fetch_add(mouse.lLastY, Ordering::Relaxed);
+        crate::modules::gameinput::note_mouse_motion(mouse.lLastX, mouse.lLastY);
     }
 }
 

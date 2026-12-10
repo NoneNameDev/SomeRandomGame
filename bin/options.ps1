@@ -21,12 +21,14 @@ $OptionDefaults = [ordered]@{
     frame_tweaks    = 'on'
     inplace         = 'on'
     ccd             = 'off'
+    ray_tracing     = 'on'
     ds_triggers     = 'on'
     ds_lightbar     = 'default'
+    prompts         = 'auto'
     licenses        = 'all'
 }
 # The output sizes the game has a display mode for: what the program's LARP_RESOLUTION takes.
-$Resolutions = '3840x2160', '2560x1440', '1920x1080', '1664x936', '1280x720'
+$Resolutions = '3840x2160', '2560x1440', '1920x1080', '1664x936', '1280x720', '2560x1600', '1920x1200', '3440x1440'
 # The add-ons by name: the store id the game asks about, and what it is.
 $Addons = [ordered]@{
     ultimate = @{ id = '9PN4LLBR8RCH'; what = 'the Ultimate Edition Upgrade' }
@@ -103,7 +105,7 @@ function Read-Options([string]$Ini) {
     if ($opt['cpu_tweaks'] -notin 'on', 'off') {
         throw "${Ini}: cpu_tweaks is on or off, not $($opt['cpu_tweaks'])"
     }
-    foreach ($k in 'frame_tweaks', 'inplace', 'ccd') {
+    foreach ($k in 'frame_tweaks', 'inplace', 'ccd', 'ray_tracing') {
         if ($opt[$k] -notin 'on', 'off') {
             throw "${Ini}: $k is on or off, not $($opt[$k])"
         }
@@ -113,6 +115,10 @@ function Read-Options([string]$Ini) {
     }
     if ($opt['ds_lightbar'] -notmatch '^(default|off|red|amber|magenta|white|#?[0-9a-f]{6})$') {
         throw "${Ini}: ds_lightbar is default, off, red, amber, magenta, white or a colour as #f330d9, not $($opt['ds_lightbar'])"
+    }
+    # The in-game button prompts (LARP_PROMPTS): auto follows the last device used.
+    if ($opt['prompts'] -notin 'auto', 'xbox', 'playstation', 'keys') {
+        throw "${Ini}: prompts is auto, xbox, playstation or keys, not $($opt['prompts'])"
     }
     $null = Get-OwnedAddons $opt['licenses'] $Ini
     $opt

@@ -453,6 +453,14 @@ fn memory() -> std::sync::MutexGuard<'static, Option<Memory>> {
     MEMORY.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// A title view heap's host heap goes (`crate::descriptor::Heap`'s drop):
+/// its run's record goes with it, so that a heap made later at its address
+/// does not take its slots (which could lie past a smaller heap's end).
+pub(crate) fn forget_heap(host: &HostHeap) {
+    let gone = memory().as_mut().and_then(|m| m.heaps.remove(&(std::ptr::from_ref(host) as usize)));
+    drop(gone);
+}
+
 /// Where the directory is (diagnostics): 0 not made yet, 1 the PC's
 /// memory, 2 the card's.
 #[cfg(feature = "diagnostics")]

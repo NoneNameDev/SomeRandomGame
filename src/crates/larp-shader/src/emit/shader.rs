@@ -178,6 +178,33 @@ pub const USER_GROUP_BASE: u32 = 0x104;
 /// without one gets in its variant (`super::quad_mask_ps`).
 /// (`sites::USER_RTAS` takes 0x105 to 0x108.)
 pub const USER_QUAD_MASK: u32 = 0x109;
+/// `RootType::Other` code of a user-data dword the host sets to 0. On NVIDIA,
+/// every other user-data read of a graphics stage adds it to its row
+/// (`lower.rs` `user_at`, `user_zero_wanted`), so the
+/// row is one the driver cannot know when it compiles the program: NVIDIA
+/// drivers (seen on generations 20 to 50, drivers 566 to 621) return stale
+/// values for some reads of root constants at a row the code names, in pixel
+/// programs of mesh-shader pipelines (objects drawn black or flashing). The
+/// same rows read at an unknown row are always right.
+pub const USER_ZERO: u32 = 0x10a;
+/// `RootType::Other` code of a user-data dword the host sets for a compute
+/// program whose host thread group runs several of the console's
+/// (`super::group_fuse`, `Shader::fuse`): the number of console thread groups
+/// in x of the dispatch, or [`GROUP_COUNT_UNFUSED`] for a dispatch the host
+/// runs with one console group to a host group (its counts are not the
+/// host's to divide: an indirect dispatch). The entry's `slot` is no root
+/// parameter: it holds the number of console groups a host group runs, by
+/// which the host divides the groups in x it dispatches. The dword is the
+/// last of the program's user data, so that the others are where the
+/// program's translation without it has them. (Clear of the codes from
+/// [`USER_MEMORY_BASE`] on, which are numbered in order.)
+pub const USER_GROUP_COUNT: u32 = 0x120;
+/// The [`USER_GROUP_COUNT`] dword of a dispatch that runs one console thread
+/// group to a host group: the first console group's worth of threads of each
+/// host group runs, as group `groupId`, and the rest return at once.
+pub const GROUP_COUNT_UNFUSED: u32 = u32::MAX;
+/// The threads of a host thread group that runs several console groups.
+pub const FUSED_THREADS: u32 = 128;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
@@ -295,6 +322,14 @@ pub(crate) struct Shader {
     /// Thread-group shared memory, in dwords.
     pub lds_dwords: u32,
     lds: Option<V>,
+    /// The console thread groups a host thread group of a compute shader
+    /// runs (`super::group_fuse`); 1: its own. More: the DXIL declares
+    /// `threads` that many times over in one row ([`Shader::host_threads`]),
+    /// and the lowering gives each thread its console group and its place in
+    /// it (`Lower::fuse_groups`).
+    pub fuse: u32,
+    /// A group barrier (`dx.op.barrier`) was emitted.
+    pub barriers: bool,
     main: V,
     pub entry: usize,
 }
@@ -303,6 +338,9 @@ impl Shader {
     /// Whether a compute shader's thread group is declared as one row (see
     /// [`Shader::host_threads`]).
     pub fn flat_group(&self) -> bool {
+        if self.fuse > 1 {
+            return true;
+        }
         match (self.threads, self.wave_size, self.mesh) {
             (Some(t), Some(wave), None) => {
                 wave != 0 && t[0] % wave != 0 && t.iter().product::<u32>() % wave == 0
@@ -328,9 +366,18 @@ impl Shader {
     /// in shared memory, never finish (seen
     /// under Proton on an NVIDIA GPU: the submission stood on
     /// the card until the title's watchdog ended the run).
+    ///
+    /// A shader whose host group runs several console groups
+    /// ([`Shader::fuse`]) declares them all in that one row.
     pub fn host_threads(&self) -> Option<[u32; 3]> {
         let t = self.threads?;
-        Some(if self.flat_group() { [t.iter().product(), 1, 1] } else { t })
+        Some(if self.flat_group() { [t.iter().product::<u32>() * self.fuse.max(1), 1, 1] } else { t })
+    }
+
+    /// Whether the shader has thread-group shared memory: dwords of it, or
+    /// its global made.
+    pub fn group_memory(&self) -> bool {
+        self.lds_dwords != 0 || self.lds.is_some()
     }
 
     pub fn new(pixel: bool) -> Self {
@@ -381,6 +428,8 @@ impl Shader {
             wave_size: None,
             lds_dwords: 0,
             lds: None,
+            fuse: 1,
+            barriers: false,
             main,
             entry,
         }
@@ -433,6 +482,8 @@ impl Shader {
         opcode: u32,
         args: &[V],
     ) -> V {
+        #[cfg(test)]
+        record(|| name.to_owned());
         // A buffer offset or element index stays below 2 GiB of bytes.
         // Offsets the title computes from data wrap to near 2^32 (a record
         // before the first, `(x - 1) * stride`); the console reads zeros
@@ -444,6 +495,9 @@ impl Shader {
         // project's pull requests 526 and 542 measured the same on an RTX
         // 5090). Clamped, the access is still past every host buffer, which
         // is bounded as before.
+        if opcode == 80 {
+            self.barriers = true;
+        }
         let bounded: Vec<V>;
         let args = match opcode {
             // rawBufferLoad, rawBufferStore: bytes. bufferLoad, bufferStore:
@@ -628,6 +682,8 @@ impl Shader {
     }
 
     pub fn annotate(&mut self, block: usize, h: V, props0: u32, props1: u32) -> V {
+        #[cfg(test)]
+        record(|| format!("handle {props0:#x} {props1:#x}"));
         let p = [self.m.i32(props0), self.m.i32(props1)];
         let p = self.m.aggregate(self.t.props, &p);
         self.op(
@@ -748,9 +804,15 @@ impl Shader {
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
-        let passes = super::shader_opt() & super::bitcode::opt::MODULE;
+        // `LARP_SHADER_OPT_EXT`: the extended clean-up instead (fast math off).
+        let ext = super::shader_opt_ext();
+        let passes = ext.unwrap_or(super::shader_opt() & super::bitcode::opt::MODULE);
         if passes != 0 {
-            self.m.optimise(passes);
+            if ext.is_some() {
+                self.m.ext_optimise(passes);
+            } else {
+                self.m.optimise(passes);
+            }
             let used = self.m.usage();
             for (flag, used) in [
                 (flags::WAVE_OPS, used.wave_ops),
@@ -763,6 +825,11 @@ impl Shader {
                 if !used {
                     self.flags &= !flag;
                 }
+            }
+            // The extended clean-up declares a wave operation it leaves
+            // whatever the lowering declared (it makes none of its own now).
+            if ext.is_some() && used.wave_ops {
+                self.flags |= flags::WAVE_OPS;
             }
         }
         let mut resources = None;
@@ -1209,4 +1276,29 @@ impl Shader {
         }
         Some(self.m.md_node(list))
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// While set ([`recording`]): the `dx.op` calls a translation on this
+    /// thread emits, by name, and its handles' properties, in order.
+    static RECORDED: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn record(what: impl FnOnce() -> String) {
+    RECORDED.with(|r| {
+        if let Some(all) = r.borrow_mut().as_mut() {
+            all.push(what());
+        }
+    });
+}
+
+/// Runs `f`, and gives what it emitted ([`RECORDED`]) with its result.
+#[cfg(test)]
+pub(crate) fn recording<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
+    RECORDED.with(|r| *r.borrow_mut() = Some(Vec::new()));
+    let out = f();
+    let all = RECORDED.with(|r| r.borrow_mut().take()).unwrap_or_default();
+    (out, all)
 }

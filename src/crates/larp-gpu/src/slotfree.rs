@@ -56,7 +56,10 @@
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool, AtomicU64, AtomicUsize,
+    Ordering::{Acquire, Relaxed, Release},
+};
 
 /// Frames the submit thread must have begun since a free before its stamp
 /// is taken (module comment).
@@ -75,7 +78,70 @@ struct Waiting {
     stamp: u64,
 }
 
-static QUEUE: Mutex<VecDeque<Waiting>> = Mutex::new(VecDeque::new());
+/// The slots waiting, oldest first. A free is stamped once and the stamped
+/// ones are always a run at the front: stamping goes along the queue and
+/// stops at the first entry too young, so no entry behind an unstamped one
+/// has a stamp.
+struct Queue {
+    entries: VecDeque<Waiting>,
+    /// How many entries at the front have their stamp (`entries[..stamped]`
+    /// all have `stamp != 0`, every one from `stamped` on has `stamp == 0`):
+    /// where the next stamping starts, so a free or a submission does not
+    /// walk the thousands stamped already.
+    stamped: usize,
+}
+
+impl Queue {
+    const fn new() -> Self {
+        Self { entries: VecDeque::new(), stamped: 0 }
+    }
+
+    fn push(&mut self, slot: u64, frame: u64) {
+        self.entries.push_back(Waiting { slot, frame, stamp: 0 });
+    }
+
+    /// Stamps the entries that `frame` makes old enough, from the first
+    /// without a stamp on, and takes out those whose wait is over (or that
+    /// are over [`LIMIT`]): their slots, how many of them went early for the
+    /// limit, and the frames they waited in sum.
+    fn take_ready(&mut self, frame: u64, started: u64, finished: u64) -> (Vec<u64>, u64, u64) {
+        if self.entries.is_empty() {
+            return (Vec::new(), 0, 0);
+        }
+        // Oldest first, so the frames and the stamps rise along the queue.
+        let stamp = started.max(1);
+        while let Some(w) = self.entries.get_mut(self.stamped) {
+            if frame < w.frame.saturating_add(FRAMES) {
+                break;
+            }
+            w.stamp = stamp;
+            self.stamped += 1;
+        }
+        let mut ready = Vec::new();
+        let mut early = 0u64;
+        let mut waited_frames = 0u64;
+        while let Some(w) = self.entries.front() {
+            let over = self.entries.len() > LIMIT;
+            if !over && (w.stamp == 0 || finished < w.stamp) {
+                break;
+            }
+            let was_stamped = w.stamp != 0;
+            early += u64::from(over && (!was_stamped || finished < w.stamp));
+            waited_frames += frame.saturating_sub(w.frame);
+            ready.push(w.slot);
+            self.entries.pop_front();
+            if was_stamped {
+                self.stamped -= 1;
+            }
+        }
+        (ready, early, waited_frames)
+    }
+}
+
+static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
+/// Whether [`QUEUE`] holds anything, written under its lock: [`send`] reads
+/// it and leaves the lock alone while nothing waits.
+static HAS_WAITING: AtomicBool = AtomicBool::new(false);
 
 /// `desc_view_pool_free` as it was (`apps/larp` `hooks`), as an address;
 /// 0 until the detour is placed.
@@ -129,13 +195,24 @@ pub fn defer(slot: u64) {
     FRAME[DEFERRED].fetch_add(1, Relaxed);
     #[cfg(feature = "diagnostics")]
     WAITING.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(slot);
-    let frame = crate::frame::current();
-    {
+    let push = PUSH.load(Relaxed);
+    let (ready, early, waited_frames) = {
         let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-        q.push_back(Waiting { slot, frame, stamp: 0 });
-        MOST.fetch_max(q.len() as u64, Relaxed);
+        let frame = crate::frame::current();
+        q.push(slot, frame);
+        MOST.fetch_max(q.entries.len() as u64, Relaxed);
+        let out = if push != 0 {
+            let (started, finished) = (crate::host::started(), crate::host::finished());
+            q.take_ready(frame, started, finished)
+        } else {
+            (Vec::new(), 0, 0)
+        };
+        HAS_WAITING.store(!q.entries.is_empty(), Release);
+        out
+    };
+    if push != 0 {
+        finish_send(push, ready, early, waited_frames);
     }
-    send();
 }
 
 /// Pushes the slots whose wait is over (module comment), each after the
@@ -144,38 +221,32 @@ pub fn defer(slot: u64) {
 /// lock: ending one takes the registry's lock and makes the host slot.
 pub(crate) fn send() {
     let push = PUSH.load(Relaxed);
-    if push == 0 {
+    if push == 0 || !HAS_WAITING.load(Acquire) {
         return;
     }
-    let frame = crate::frame::current();
-    let (started, finished) = (crate::host::started(), crate::host::finished());
-    let mut ready = Vec::new();
-    let mut early = 0u64;
-    {
+    let (ready, early, waited_frames) = {
         let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-        if q.is_empty() {
+        if q.entries.is_empty() {
+            HAS_WAITING.store(false, Release);
             return;
         }
-        // Oldest first, so the frames and the stamps rise along the queue.
-        for w in q.iter_mut() {
-            if w.stamp != 0 {
-                continue;
-            }
-            if frame < w.frame + FRAMES {
-                break;
-            }
-            w.stamp = started.max(1);
+        let frame = crate::frame::current();
+        let (started, finished) = (crate::host::started(), crate::host::finished());
+        let out = q.take_ready(frame, started, finished);
+        if q.entries.is_empty() {
+            HAS_WAITING.store(false, Release);
         }
-        while let Some(w) = q.front() {
-            let over = q.len() > LIMIT;
-            if !over && (w.stamp == 0 || finished < w.stamp) {
-                break;
-            }
-            early += u64::from(over && (w.stamp == 0 || finished < w.stamp));
-            FRAME[WAITED_FRAMES].fetch_add(frame.saturating_sub(w.frame), Relaxed);
-            ready.push(w.slot);
-            q.pop_front();
-        }
+        out
+    };
+    finish_send(push, ready, early, waited_frames);
+}
+
+/// The second half of [`defer`] and [`send`], outside the queue's lock: the
+/// counts, then the slots taken out go back to the title's pool, each after
+/// the layer's hold on its host slot is ended.
+fn finish_send(push: usize, ready: Vec<u64>, early: u64, waited_frames: u64) {
+    if waited_frames > 0 {
+        FRAME[WAITED_FRAMES].fetch_add(waited_frames, Relaxed);
     }
     if early > 0 {
         FRAME[EARLY].fetch_add(early, Relaxed);
@@ -267,7 +338,7 @@ pub(crate) fn line(frames: f64) {
     #[cfg(feature = "diagnostics")]
     {
         let c: [f64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed) as f64);
-        let waiting = QUEUE.lock().unwrap_or_else(|e| e.into_inner()).len();
+        let waiting = QUEUE.lock().unwrap_or_else(|e| e.into_inner()).entries.len();
         if c[DEFERRED] > 0.0 || waiting > 0 {
             tracing::debug!(
                 "freed view slots per frame: {:.1} held back from the title's pool, {:.1} given back (after {:.1} frames \
@@ -298,4 +369,212 @@ pub(crate) fn line(frames: f64) {
     }
     #[cfg(not(feature = "diagnostics"))]
     let _ = frames;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The queue as it was before the cursor: every call walks the stamped
+    /// entries again.
+    fn full_scan(q: &mut VecDeque<Waiting>, frame: u64, started: u64, finished: u64) -> (Vec<u64>, u64, u64) {
+        if q.is_empty() {
+            return (Vec::new(), 0, 0);
+        }
+        for w in q.iter_mut() {
+            if w.stamp != 0 {
+                continue;
+            }
+            if frame < w.frame + FRAMES {
+                break;
+            }
+            w.stamp = started.max(1);
+        }
+        let mut ready = Vec::new();
+        let mut early = 0u64;
+        let mut waited_frames = 0u64;
+        while let Some(w) = q.front() {
+            let over = q.len() > LIMIT;
+            if !over && (w.stamp == 0 || finished < w.stamp) {
+                break;
+            }
+            early += u64::from(over && (w.stamp == 0 || finished < w.stamp));
+            waited_frames += frame.saturating_sub(w.frame);
+            ready.push(w.slot);
+            q.pop_front();
+        }
+        (ready, early, waited_frames)
+    }
+
+    fn same(q: &Queue, r: &VecDeque<Waiting>) {
+        assert_eq!(q.entries.len(), r.len());
+        assert!(q.stamped <= q.entries.len());
+        for (i, (a, b)) in q.entries.iter().zip(r.iter()).enumerate() {
+            assert_eq!((a.slot, a.frame, a.stamp), (b.slot, b.frame, b.stamp));
+            if i < q.stamped {
+                assert_ne!(a.stamp, 0, "entry {i} is before the cursor and must have its stamp");
+            } else {
+                assert_eq!(a.stamp, 0, "entry {i} is at or behind the cursor and must have no stamp");
+            }
+        }
+    }
+
+    #[test]
+    fn stamp_cursor_matches_full_scan_and_limit_eviction() {
+        let mut fast = Queue::new();
+        let mut reference: VecDeque<Waiting> = VecDeque::new();
+        let mut slot = 0x1000u64;
+        let mut frame = 1u64;
+        let mut started = 1u64;
+        let mut finished = 0u64;
+
+        // Frames going by with submissions starting and finishing between
+        // the frees.
+        for step in 0..400u64 {
+            if step % 20 == 0 {
+                frame += 1;
+            }
+            if step % 7 == 0 {
+                started += 1;
+            }
+            if step % 11 == 0 && finished < started {
+                finished += 1;
+            }
+            for _ in 0..5 {
+                slot += 0x20;
+                fast.push(slot, frame);
+                reference.push_back(Waiting { slot, frame, stamp: 0 });
+                let got = fast.take_ready(frame, started, finished);
+                let expected = full_scan(&mut reference, frame, started, finished);
+                assert_eq!(got, expected);
+                same(&fast, &reference);
+            }
+        }
+
+        // Everything goes back.
+        frame += FRAMES + 1;
+        started += 1;
+        finished = started;
+        let got = fast.take_ready(frame, started, finished);
+        let expected = full_scan(&mut reference, frame, started, finished);
+        assert_eq!(got, expected);
+        assert!(fast.entries.is_empty());
+        assert_eq!(fast.stamped, 0);
+
+        // Over the limit with no entry stamped: the early ones leave and the
+        // cursor stays at 0.
+        for _ in 0..=LIMIT + 10 {
+            slot += 0x20;
+            fast.push(slot, frame);
+            reference.push_back(Waiting { slot, frame, stamp: 0 });
+        }
+        let got = fast.take_ready(frame, started, finished);
+        let expected = full_scan(&mut reference, frame, started, finished);
+        assert_eq!(got, expected);
+        assert_eq!(got.1, 11);
+        assert_eq!(fast.stamped, 0);
+        same(&fast, &reference);
+
+        // Over the limit with stamped entries whose lists have not finished
+        // in front of unstamped ones.
+        frame += FRAMES;
+        started += 10;
+        let got = fast.take_ready(frame, started, finished);
+        let expected = full_scan(&mut reference, frame, started, finished);
+        assert_eq!(got, expected);
+        assert_eq!(fast.stamped, LIMIT);
+        for _ in 0..5 {
+            slot += 0x20;
+            fast.push(slot, frame);
+            reference.push_back(Waiting { slot, frame, stamp: 0 });
+        }
+        let got = fast.take_ready(frame, started, finished);
+        let expected = full_scan(&mut reference, frame, started, finished);
+        assert_eq!(got, expected);
+        assert_eq!(got.1, 5);
+        assert_eq!(fast.stamped, LIMIT - 5);
+        same(&fast, &reference);
+    }
+
+    /// Frees pushed with frames that do not rise along the queue (two
+    /// threads read the frame count and take the lock in the other order):
+    /// the stamped entries are a run at the front all the same.
+    #[test]
+    fn stamp_cursor_matches_full_scan_with_frames_out_of_order() {
+        let mut fast = Queue::new();
+        let mut reference: VecDeque<Waiting> = VecDeque::new();
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let (mut frame, mut started, mut finished) = (10u64, 1u64, 0u64);
+        for step in 0..20_000u64 {
+            match next() % 8 {
+                0 => frame += 1,
+                1 => started += 1,
+                2 if finished < started => finished += 1,
+                _ => {}
+            }
+            if next() % 3 != 0 {
+                let slot = 0x1000 + step * 0x20;
+                // At the frame count or one behind it.
+                let at = frame - next() % 2;
+                fast.push(slot, at);
+                reference.push_back(Waiting { slot, frame: at, stamp: 0 });
+            }
+            let got = fast.take_ready(frame, started, finished);
+            let expected = full_scan(&mut reference, frame, started, finished);
+            assert_eq!(got, expected, "step {step}");
+            same(&fast, &reference);
+        }
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn benchmark_stamp_cursor_against_full_scan() {
+        use std::time::Instant;
+
+        // Some 2,800 frees a frame over four frames; the first frame's are
+        // stamped and wait for their submission to finish.
+        let mut fast = Queue::new();
+        let mut old: VecDeque<Waiting> = VecDeque::new();
+        for f in 1..=4u64 {
+            for i in 0..2_800u64 {
+                let s = (f << 20) + i * 32;
+                fast.push(s, f);
+                old.push_back(Waiting { slot: s, frame: f, stamp: 0 });
+            }
+        }
+        let _ = fast.take_ready(4, 10, 9);
+        let _ = full_scan(&mut old, 4, 10, 9);
+
+        let frees = 2_800u64;
+        let t0 = Instant::now();
+        for i in 0..frees {
+            let s = (5u64 << 20) + i * 32;
+            old.push_back(Waiting { slot: s, frame: 4, stamp: 0 });
+            let (ready, _, _) = full_scan(&mut old, 4, 10, 9);
+            std::hint::black_box(ready);
+        }
+        let old_time = t0.elapsed();
+
+        let t1 = Instant::now();
+        for i in 0..frees {
+            let s = (5u64 << 20) + i * 32;
+            fast.push(s, 4);
+            let (ready, _, _) = fast.take_ready(4, 10, 9);
+            std::hint::black_box(ready);
+        }
+        let new_time = t1.elapsed();
+
+        eprintln!(
+            "{frees} frees in one frame behind 2,800 stamped and 8,400 waiting: full scan {:.3} ms, cursor {:.3} ms, {:.1}x",
+            old_time.as_secs_f64() * 1e3,
+            new_time.as_secs_f64() * 1e3,
+            old_time.as_secs_f64() / new_time.as_secs_f64(),
+        );
+    }
 }

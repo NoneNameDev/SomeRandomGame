@@ -602,7 +602,20 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
     let file = file(hash, stage)?;
-    let with = match with_views(host, &file.views) {
+    // The replacement's code runs a host thread group for each console group: a translation
+    // whose host group runs several (`larp_shader::emit::group_fuse`) gives its interface
+    // without the dword that says so, which is the translation's interface without that
+    // switch (`HostShader::without_group_fuse`), and the host dispatches the title's groups.
+    let unfused;
+    let translated: &HostShader = if host.group_fuse().is_some() {
+        let mut own = host.clone();
+        own.without_group_fuse();
+        unfused = own;
+        &unfused
+    } else {
+        host
+    };
+    let with = match with_views(translated, &file.views) {
         Ok(with) => with,
         Err(why) => {
             REFUSED.fetch_add(1, Relaxed);
